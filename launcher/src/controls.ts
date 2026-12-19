@@ -812,12 +812,14 @@ export const resolutionChoices = [
   '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
 ]
 
-// Same ranking as hardware::default_resolution. Choices descend by pixel count.
-export function outputSize(profile: string, resolution: string, display?: Display): string {
+// Same result as hardware::auto_output: Ultrawide fills the display at its own
+// size, otherwise choices are ranked in descending pixel count.
+export function outputSize(profile: string, resolution: string, display?: Display, ultrawide = false): string {
   if (resolution !== 'default') return resolution
   const { displayWidth: width, displayHeight: height } = display ?? {}
   const x = profile === 'series-x'
   if (width == null || height == null) return x ? '3840x2160' : '1920x1080'
+  if (ultrawide && width >= 640 && width <= 7680 && height >= 360 && height <= 4320) return `${width}x${height}`
   const cap = x ? 3840 * 2400 : 2560 * 1440
   let largest: string | undefined
   for (const size of resolutionChoices) {
@@ -838,17 +840,17 @@ export function fitBadges(key: string, launch: LaunchOptions, display?: Display)
     case 'frame_generation': return ['Heavy VRAM']
     case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
     case 'resolution': {
-      const [w, h] = outputSize(launch.console, launch.resolution, display).split('x').map(Number)
+      const [w, h] = outputSize(launch.console, launch.resolution, display, launch.ultrawide).split('x').map(Number)
       return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
     }
     default: return []
   }
 }
 
-export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean, display?: Display): boolean {
+export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean, display?: Display, ultrawide = false): boolean {
   if (profile !== 'series-s') return true
   return nvidia && (upscaler === 'dlss' || upscaler === 'default')
-    && seriesSNative.has(outputSize(profile, resolution, display))
+    && seriesSNative.has(outputSize(profile, resolution, display, ultrawide))
 }
 
 const renderScales = new Map([
@@ -861,8 +863,8 @@ export function defaultUpscalerMode(profile: string): string {
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
-export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean, display?: Display): string {
-  const output = outputSize(profile, resolution, display)
+export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean, display?: Display, ultrawide = false): string {
+  const output = outputSize(profile, resolution, display, ultrawide)
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
   const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(profile)
     : mode === 'native' && !allowsNative(profile, output, upscaler, nvidia) ? 'quality' : mode

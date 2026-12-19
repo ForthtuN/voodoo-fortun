@@ -491,6 +491,36 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
   }
 })
 
+test('Auto with Ultrawide shows and budgets the native display size', () => {
+  for (const [displayWidth, displayHeight, s, x] of [
+    [3840, 1600, '2560x1440', '3440x1440'],
+    [5120, 2160, '2560x1440', '3840x2160'],
+    [5120, 1440, '2560x1440', '3440x1440'],
+    [3440, 1440, '2560x1440', '3440x1440'],
+    [2560, 1080, '1920x1080', '1920x1080'],
+    [1920, 1080, '1920x1080', '1920x1080'],
+  ]) {
+    const hw = { ...ampere, displayWidth, displayHeight }
+    const native = `${displayWidth}x${displayHeight}`
+    for (const [console, clamped] of [['series-s', s], ['series-x', x]]) {
+      assert.equal(outputSize(console, 'default', hw), clamped)
+      assert.equal(outputSize(console, 'default', hw, true), native)
+      assert.equal(outputSize(console, '2560x1440', hw, true), '2560x1440')
+      for (const [ultrawide, resolution] of [[true, native], [false, clamped]]) {
+        assert.deepEqual(evaluateConfigFit(hw, config({ console, ultrawide }), {}),
+          evaluateConfigFit(hw, config({ console, ultrawide, resolution }), {}))
+        assert.deepEqual(fitBadges('resolution', { console, ultrawide, resolution: 'default' }, hw),
+          fitBadges('resolution', { console, ultrawide, resolution }, hw))
+      }
+    }
+  }
+  // Without a usable display size the game keeps its standard choice.
+  for (const display of [undefined, { displayWidth: 7681, displayHeight: 2160 }, { displayWidth: 5120, displayHeight: 4321 },
+    { displayWidth: 639, displayHeight: 360 }, { displayWidth: 640, displayHeight: 359 }]) {
+    assert.equal(outputSize('series-x', 'default', display, true), outputSize('series-x', 'default', display))
+  }
+})
+
 test('Series S at Max FPS still offers granular Trim and Undo when over budget', () => {
   const app = fixture()
   app.config = config()

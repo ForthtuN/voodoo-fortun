@@ -47,13 +47,14 @@ fn gb(mib: i64) -> f32 {
 fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> ConfigFit {
     let opt = &config.launch;
     let output = match opt.resolution.as_str() {
-        "default" => crate::hardware::default_resolution(
+        "default" => crate::hardware::auto_output(
             &opt.console,
+            opt.ultrawide,
             hw.display_width.zip(hw.display_height),
         ),
-        other => other,
+        other => other.into(),
     };
-    let mut s = vram::Settings::from_choices(&opt.console, output, |key| {
+    let mut s = vram::Settings::from_choices(&opt.console, &output, |key| {
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
     s.dlss_preset.clone_from(&opt.dlss_preset);
@@ -279,6 +280,23 @@ mod tests {
         let auto = evaluate_config_fit(&hw, &config, &Values::new());
         config.launch.resolution = "1920x1080".into();
         assert_eq!(auto, evaluate_config_fit(&hw, &config, &Values::new()));
+    }
+
+    #[test]
+    fn auto_ultrawide_budgets_the_native_display_size() {
+        let mut hw = adapter("GeForce RTX 3080", 10.0);
+        let mut config = Config::default();
+        config.launch.console = "series-x".into();
+        for (width, height, clamped) in [(3840, 1600, "3440x1440"), (5120, 2160, "3840x2160")] {
+            (hw.display_width, hw.display_height) = (Some(width), Some(height));
+            for (ultrawide, output) in [(true, format!("{width}x{height}")), (false, clamped.into())] {
+                config.launch.ultrawide = ultrawide;
+                config.launch.resolution = "default".into();
+                let auto = evaluate_config_fit(&hw, &config, &Values::new());
+                config.launch.resolution = output;
+                assert_eq!(auto, evaluate_config_fit(&hw, &config, &Values::new()));
+            }
+        }
     }
 
     #[test]

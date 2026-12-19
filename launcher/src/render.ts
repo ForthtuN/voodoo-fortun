@@ -436,7 +436,8 @@ function formatSliderReadout(
 }
 
 function defaultResolutionLabel(): string {
-  return t('Auto ({0})', outputSize(state.config.launch.console, 'default', state.hardware))
+  const { console: profile, ultrawide } = state.config.launch
+  return t('Auto ({0})', outputSize(profile, 'default', state.hardware, ultrawide))
 }
 
 function renderResolutionSelectHtml(id: string): string {
@@ -461,7 +462,8 @@ function isSeriesS(): boolean {
 }
 
 function nativeAvailable(): boolean {
-  return allowsNative(state.config.launch.console, state.config.launch.resolution, settingValue('upscaler'), isNvidiaGpu(), state.hardware)
+  const { console: profile, resolution, ultrawide } = state.config.launch
+  return allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), state.hardware, ultrawide)
 }
 
 // Keep a saved Native preference when changing profile or resolution. Display
@@ -480,10 +482,10 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   disabled ||= !!state.config?.linux?.pins.upscaler_mode
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = displayChoice('upscaler_mode')
-  const { console: profile, resolution } = state.config.launch
+  const { console: profile, resolution, ultrawide } = state.config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware)
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware, ultrawide)
     const label = mode === 'default' && size
       ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile))) : formatChoiceLabel(mode)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]

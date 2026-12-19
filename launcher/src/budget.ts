@@ -33,7 +33,7 @@ export interface ConfigFit {
 
 function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Values) {
   return {
-    console: launch.console, resolution: outputSize(launch.console, launch.resolution, hw),
+    console: launch.console, resolution: outputSize(launch.console, launch.resolution, hw, launch.ultrawide),
     dlssPreset: launch.dlssPreset, dlssInt8: launch.dlssInt8,
     streamBudget: launch.streamBudget ?? 0, cardBudget: launch.cardBudget ?? 0, keptMipsMb: launch.keptMipsMb ?? 0,
     upscaler: v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',

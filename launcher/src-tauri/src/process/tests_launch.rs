@@ -267,6 +267,40 @@ fn auto_resolution_overrides_only_a_different_console_default() {
 }
 
 #[test]
+fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    for (display, ultrawide, resolution, s, x) in [
+        ((3840, 1600), true, "default", None, None),
+        ((5120, 2160), true, "default", None, None),
+        ((5120, 1440), true, "default", None, None),
+        ((3440, 1440), true, "default", None, None),
+        ((2560, 1080), true, "default", None, None),
+        ((1920, 1080), true, "default", None, None),
+        ((3840, 1600), true, "3440x1440", Some("3440x1440"), Some("3440x1440")),
+        ((3840, 1600), false, "default", Some("2560x1440"), Some("3440x1440")),
+        ((5120, 2160), false, "default", Some("2560x1440"), None),
+        ((5120, 1440), false, "default", Some("2560x1440"), Some("3440x1440")),
+        ((2560, 1080), false, "default", None, Some("1920x1080")),
+    ] {
+        cfg.launch.ultrawide = ultrawide;
+        cfg.launch.resolution = resolution.into();
+        for (console, expected) in [("series-s", s), ("series-x", x)] {
+            cfg.launch.console = console.into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let cmd = build(&LaunchContext, &cfg, root, kind, None, true, Some(display)).unwrap();
+                let case = format!("{display:?} ultrawide={ultrawide} {resolution} {console}");
+                assert_eq!(child_env(&cmd, "LARP_RESOLUTION"), expected.map(std::ffi::OsStr::new), "{case}");
+                let toggle = if ultrawide { "1" } else { "0" };
+                assert_eq!(child_env(&cmd, "LARP_ULTRAWIDE"), Some(std::ffi::OsStr::new(toggle)), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

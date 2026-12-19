@@ -187,7 +187,7 @@ export function graphicsSummary(): string {
     t(consoleField.choices!.find(([id]) => id === profile)![1]),
     provider === 'off' ? 'TAAU' :
       formatChoiceLabel(provider) + ' ' + formatChoiceLabel(mode === 'default' ? defaultUpscalerMode(state.config.launch.console) : mode),
-    formatChoiceLabel(outputSize(state.config.launch.console, state.config.launch.resolution, state.hardware)),
+    formatChoiceLabel(outputSize(state.config.launch.console, state.config.launch.resolution, state.hardware, state.config.launch.ultrawide)),
   ].join(listSeparator())
 }
 

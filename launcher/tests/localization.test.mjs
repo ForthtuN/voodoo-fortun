@@ -148,6 +148,19 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
 })
 
+test('Auto with Ultrawide previews the native display size and its Series S native limit', () => {
+  const wide = { displayWidth: 3840, displayHeight: 1600 }
+  const preview = (profile, mode, display, ultrawide) => renderDimensions(profile, 'default', mode, 'dlss', true, display, ultrawide)
+  assert.equal(preview('series-x', 'native', wide, true), '3840×1600')
+  assert.equal(preview('series-x', 'performance', wide, true), '1920×800')
+  assert.equal(preview('series-x', 'native', wide, false), '3440×1440')
+  assert.equal(preview('series-x', 'native', { displayWidth: 5120, displayHeight: 2160 }, true), '5120×2160')
+  assert.ok(allowsNative('series-s', 'default', 'dlss', true, wide, false))
+  assert.ok(!allowsNative('series-s', 'default', 'dlss', true, wide, true))
+  assert.ok(allowsNative('series-s', 'default', 'dlss', true, { displayWidth: 1920, displayHeight: 1080 }, true))
+  assert.equal(preview('series-s', 'native', wide, true), preview('series-s', 'quality', wide, true))
+})
+
 test('Auto follows the console for all host backends while explicit Performance and TAAU stay separate', () => {
   for (const [backend, nvidia] of [['dlss', true], ['fsr', false], ['xess', false], ['default', true], ['default', false]]) {
     for (const profile of ['series-x', 'series-s', 'series-x']) {

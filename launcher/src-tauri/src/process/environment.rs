@@ -406,14 +406,17 @@ fn build_for_adapter(
     } else if runtime == DlssFg::Int8 {
         child.env("LARP_DLSS_INT8_FG", "1");
     }
-    let output = if launch.resolution == DEFAULT {
-        crate::hardware::default_resolution(&launch.console, display)
+    // With Auto and Ultrawide the game fills the display at its own size and
+    // applies uw-options.ini. A requested size would replace both.
+    let output = if launch.resolution != DEFAULT {
+        Some(launch.resolution.as_str())
+    } else if crate::hardware::ultrawide_display(launch.ultrawide, display).is_some() {
+        None
     } else {
-        &launch.resolution
+        let size = crate::hardware::default_resolution(&launch.console, display);
+        (size != crate::hardware::default_resolution(&launch.console, None)).then_some(size)
     };
-    if launch.resolution != DEFAULT
-        || output != crate::hardware::default_resolution(&launch.console, None)
-    {
+    if let Some(output) = output {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), output);
     }
