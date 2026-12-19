@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include "placement_diag.h"
 #include <atomic>
 
 #include <combaseapi.h>
@@ -989,6 +990,10 @@ static bool ValidateAllocateMemoryParameters(
     return pAllocDesc &&
         pAllocInfo &&
         ppAllocation &&
+        (!(pAllocDesc->Flags & ALLOCATION_FLAG_LARP_TRY_EXISTING) ||
+            (pAllocDesc->CustomPool && (pAllocDesc->Flags & ALLOCATION_FLAG_NEVER_ALLOCATE))) &&
+        (!(pAllocDesc->Flags & ALLOCATION_FLAG_LARP_SMALL_RESERVE) ||
+            (pAllocDesc->Flags & ALLOCATION_FLAG_LARP_TRY_EXISTING)) &&
         IsPow2(pAllocInfo->Alignment) &&
         pAllocInfo->SizeInBytes > 0 &&
         pAllocInfo->SizeInBytes % 4 == 0;
@@ -1076,6 +1081,7 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
         void LockRead() { AcquireSRWLockShared(&m_Lock); }
         void UnlockRead() { ReleaseSRWLockShared(&m_Lock); }
         void LockWrite() { AcquireSRWLockExclusive(&m_Lock); }
+        bool TryLockWrite() { return TryAcquireSRWLockExclusive(&m_Lock) != 0; }
         void UnlockWrite() { ReleaseSRWLockExclusive(&m_Lock); }
     
     private:
@@ -1089,6 +1095,7 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
         void LockRead() { m_Mutex.lock_shared(); }
         void UnlockRead() { m_Mutex.unlock_shared(); }
         void LockWrite() { m_Mutex.lock(); }
+        bool TryLockWrite() { return m_Mutex.try_lock(); }
         void UnlockWrite() { m_Mutex.unlock(); }
     
     private:
@@ -4603,6 +4610,9 @@ public:
     size_t GetAllocationCount() const override { return m_AllocCount; }
     size_t GetFreeRegionsCount() const override { return m_BlocksFreeCount + 1; }
     UINT64 GetSumFreeSize() const override { return m_BlocksFreeSize + m_NullBlock->size; }
+    // Read-only physical walk, only on an actual growth miss / diagnostic
+    // comparison. CheckBlock mutates free-list order, so do not call it here.
+    void LarpGaps(UINT64 alignment, UINT64& raw, UINT64& aligned) const;
     bool IsEmpty() const override { return m_NullBlock->offset == 0; }
     UINT64 GetAllocationOffset(AllocHandle allocHandle) const override { return ((Block*)allocHandle)->offset; };
 
@@ -4914,10 +4924,49 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
             prevListBlock = prevListBlock->NextFree();
         }
     }
-    else if (strategy & ALLOCATION_FLAG_STRATEGY_MIN_MEMORY)
+    else if (strategy & (ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED_MASK))
     {
         // Check best fit bucket
         prevListBlock = FindFreeBlock(allocSize, prevListIndex);
+        if (strategy & ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED_MASK)
+        {
+            // MIN_MEMORY normally accepts the first aligned fit from this
+            // bucket. Try a short, read-only comparison before committing.
+            // Smaller holes consume less contiguous space; ties avoid
+            // leading alignment slivers and prefer lower physical offsets.
+            // Do not probe by CheckBlock: it changes free-list ordering.
+            Block* best = NULL;
+            UINT64 bestPadding = 0;
+            const unsigned bound = strategy & ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED2 ? 2 :
+                strategy & ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED4 ? 4 :
+                strategy & ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED16 ? 16 : 8;
+            for (unsigned inspected = 0; prevListBlock && inspected < bound; ++inspected)
+            {
+                Block* b = prevListBlock;
+                prevListBlock = b->NextFree();
+                const UINT64 padding = AlignUp(b->offset, allocAlignment) - b->offset;
+                if (padding > b->size || allocSize > b->size - padding)
+                    continue;
+                if (!best || b->size < best->size ||
+                    (b->size == best->size && (padding < bestPadding ||
+                        (padding == bestPadding && b->offset < best->offset))))
+                {
+                    best = b;
+                    bestPadding = padding;
+                }
+                // Exact fit leaves no fragment; no further search needed.
+                if (b->size == allocSize && padding == 0)
+                    break;
+            }
+            if (best)
+            {
+                // Fits by the same alignment/size rule, under the same pool
+                // lock. Only the chosen block is mutated.
+                return CheckBlock(*best, prevListIndex, allocSize, allocAlignment, pAllocationRequest);
+            }
+            // All visited holes failed. Resume from the first unvisited one,
+            // then use the unchanged MIN_MEMORY null/larger/full fallback.
+        }
         while (prevListBlock)
         {
             if (CheckBlock(*prevListBlock, prevListIndex, allocSize, allocAlignment, pAllocationRequest))
@@ -5018,6 +5067,18 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
 
     // No more memory sadly
     return false;
+}
+
+void BlockMetadata_TLSF::LarpGaps(UINT64 alignment, UINT64& raw, UINT64& aligned) const
+{
+    for (const Block* b=m_NullBlock; b; b=b->prevPhysical)
+    {
+        if (!b->IsFree()) continue;
+        const UINT64 padding=AlignUp(b->offset, alignment)-b->offset;
+        raw=D3D12MA_MAX(raw,b->size);
+        if (b->size >= padding && b->size-padding >= GetDebugMargin())
+            aligned=D3D12MA_MAX(aligned,b->size-padding-GetDebugMargin());
+    }
 }
 
 void BlockMetadata_TLSF::Alloc(
@@ -5845,6 +5906,12 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    void LarpConfigure(TexturePolicy* policy, UINT index) { m_LarpPolicy=policy; m_LarpPool=index; }
+    UINT LarpPoolIndex(const void* policy) const { return policy && m_LarpPolicy==policy ? m_LarpPool : 0xFF; }
+    bool LarpMaintain(TexturePoolStats& stats, bool forceTrim);
+    bool LarpGap(UINT64 size, UINT64 alignment, UINT64& gap);
+    void LarpBenchmarkSnapshot(UINT64 out[3]);
+    void LarpBenchmarkLayout(UINT64 out[9]);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -5883,6 +5950,18 @@ private:
     Vector<NormalBlock*> m_Blocks;
     UINT m_NextBlockId;
     bool m_IncrementalSort = true;
+    TexturePolicy* m_LarpPolicy = nullptr;
+    UINT m_LarpPool = 0;
+    NormalBlock* m_LarpRetained = nullptr;
+    bool m_LarpSuppressedTrim = false;
+    UINT64 m_LarpRetainedSince = 0, m_LarpLastGrowth = 0, m_LarpLastTrim = 0;
+    TexturePoolStats m_LarpStats = {};
+    std::atomic<uint64_t> m_LarpEntrants{0};
+    bool LarpHeadroom(const Budget& budget, UINT64 extra = 0) const;
+    RetentionBudgetResult LarpHeadroomResult(const Budget& budget, UINT64 extra = 0) const;
+    bool LarpRetain(NormalBlock* block, const Budget& budget, UINT64 now);
+    void LarpTrimmed(NormalBlock* block, UINT64 now, UINT64 reason);
+    HRESULT LarpCreateBlock(UINT64 blockSize, size_t* pNewBlockIndex, UINT64 size, UINT64 alignment, const Budget& budget);
 
     // Disable incremental sorting when freeing allocations
     void SetIncrementalSort(bool val) { m_IncrementalSort = val; }
@@ -7878,6 +7957,27 @@ HRESULT AllocatorPimpl::AllocateHeap(
 
     HRESULT hr;
     ID3D12Heap* heap = nullptr;
+    auto* policy=placement_diag::current_policy;
+    GrowthObservation dedicated={};
+    GrowthObservation* observation=nullptr;
+    if (policy && policy->diag)
+    {
+        observation=&dedicated;
+        dedicated.pool=UINT64_MAX;
+        dedicated.heap_flags=uint64_t(heapDesc.Flags);
+        dedicated.request_bytes=dedicated.heap_bytes=allocInfo.SizeInBytes;
+        dedicated.alignment=allocInfo.Alignment;
+        dedicated.cause=5;
+        dedicated.trim_age_ms=UINT64_MAX;
+        Budget budget={};
+        GetBudgetForHeapProperties(budget,heapDesc.Properties);
+        dedicated.budget=budget.BudgetBytes;
+        dedicated.usage=budget.UsageBytes;
+        dedicated.budget_age_ms=UINT64_MAX;
+        dedicated.budget_live=policy->read_budget(dedicated.sampled_budget,dedicated.sampled_usage,dedicated.budget_age_ms);
+    }
+    placement_diag::Measure timing(&PlacementDiag::heap_us, &PlacementDiag::heap_calls, true);
+    placement_diag::NativeGrowth native(observation,policy && policy->coordinate);
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     if (m_Device4)
         hr = m_Device4->CreateHeap1(&heapDesc, committedAllocParams.m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
@@ -7888,6 +7988,16 @@ HRESULT AllocatorPimpl::AllocateHeap(
             hr = m_Device->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&heap));
         else
             hr = E_NOINTERFACE;
+    }
+    native.finish(hr);
+    timing.finish();
+    if (observation)
+    {
+        policy->dedicated_count.fetch_add(1,std::memory_order_relaxed);
+        policy->dedicated_us.fetch_add(dedicated.heap_us,std::memory_order_relaxed);
+        policy->dedicated_bytes.fetch_add(dedicated.heap_bytes,std::memory_order_relaxed);
+        if (FAILED(hr)) policy->dedicated_failed.fetch_add(1,std::memory_order_relaxed);
+        placement_diag::observe(dedicated);
     }
 
     if (SUCCEEDED(hr))
@@ -8451,6 +8561,10 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Flags = m_HeapFlags;
 
     HRESULT hr;
+    placement_diag::Measure timing(&PlacementDiag::heap_us, &PlacementDiag::heap_calls, true);
+    auto* policy=placement_diag::current_policy;
+    placement_diag::NativeGrowth native(placement_diag::current_growth,
+        placement_diag::current_growth && policy && policy->coordinate);
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     ID3D12Device4* const device4 = m_Allocator->GetDevice4();
     if (device4)
@@ -8463,6 +8577,8 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
         else
             hr = E_NOINTERFACE;
     }
+    native.finish(hr);
+    timing.finish();
 
     if (SUCCEEDED(hr))
     {
@@ -8648,10 +8764,12 @@ BlockVector::BlockVector(
 
 BlockVector::~BlockVector()
 {
+    const UINT64 protectedBytes=m_LarpRetained ? m_LarpRetained->m_pMetadata->GetSize() : 0;
     for (size_t i = m_Blocks.size(); i--; )
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_Blocks[i]);
     }
+    if (protectedBytes) m_LarpPolicy->release(protectedBytes);
 }
 
 HRESULT BlockVector::CreateMinBlocks()
@@ -8682,9 +8800,52 @@ HRESULT BlockVector::Allocate(
 {
     size_t allocIndex;
     HRESULT hr = S_OK;
+    struct Entrants {
+        std::atomic<uint64_t>* count;
+        explicit Entrants(std::atomic<uint64_t>* c) : count(c) {
+            if (count) count->fetch_add(1,std::memory_order_relaxed);
+        }
+        ~Entrants() { if (count) count->fetch_sub(1,std::memory_order_relaxed); }
+    } entrants(m_LarpPolicy && m_LarpPolicy->diag ? &m_LarpEntrants : nullptr);
+
+    if (allocDesc.Flags & ALLOCATION_FLAG_LARP_TRY_EXISTING)
+    {
+        // Optional alternate-pool path. No second blocking pool wait,
+        // no nested pool locks, no committed or new block allocation.
+        if (allocationCount!=1 || !allocDesc.CustomPool ||
+            !(allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE))
+            return E_INVALIDARG;
+        *pAllocations=nullptr;
+        const bool lock=m_hAllocator->UseMutex();
+        placement_diag::Measure wait(&PlacementDiag::pool_wait_us);
+        if (lock && !m_Mutex.TryLockWrite()) return E_PENDING;
+        wait.finish();
+        struct Unlock {
+            D3D12MA_RW_MUTEX* mutex;
+            ~Unlock() { if (mutex) mutex->UnlockWrite(); }
+        } unlock{lock ? &m_Mutex : nullptr};
+        placement_diag::Measure hold(&PlacementDiag::pool_hold_ns);
+        if (allocDesc.Flags & ALLOCATION_FLAG_LARP_SMALL_RESERVE)
+        {
+            // Count current free bytes under this same lock, not a stale
+            // cross-pool snapshot. This is an aggregate floor, NOT a
+            // promise that a contiguous aligned gap exists.
+            if (m_LarpPool!=2) return E_INVALIDARG;
+            UINT64 free=0;
+            for (size_t i=0;i<m_Blocks.size();++i)
+                free+=m_Blocks[i]->m_pMetadata->GetSumFreeSize();
+            if (free<size || free-size<D3D12MA_DEBUG_MARGIN) return E_OUTOFMEMORY;
+            const UINT64 reserve=D3D12MA_MAX(UINT64(1)<<20,m_PreferredBlockSize/8);
+            if (free-size-D3D12MA_DEBUG_MARGIN<reserve) return E_ACCESSDENIED;
+        }
+        return AllocatePage(size,alignment,allocDesc,pAllocations);
+    }
 
     {
+        placement_diag::Measure wait(&PlacementDiag::pool_wait_us);
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        wait.finish();
+        placement_diag::Measure hold(&PlacementDiag::pool_hold_ns);
         for (allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
         {
             hr = AllocatePage(
@@ -8715,11 +8876,13 @@ HRESULT BlockVector::Allocate(
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
+    UINT64 releaseProtected=0;
+    UINT64 trimReason=0;
 
     bool budgetExceeded = false;
+    Budget budget = {};
     if (IsHeapTypeStandard(m_HeapProps.Type))
     {
-        Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
     }
@@ -8742,12 +8905,15 @@ void BlockVector::Free(Allocation* hAllocation)
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
+                trimReason=budgetExceeded ? 2 : 1;
                 Remove(pBlock);
             }
             // We now have first empty block.
             else
             {
                 m_HasEmptyBlock = true;
+                if (m_LarpPolicy && m_LarpPolicy->retain)
+                    LarpRetain(pBlock,budget,placement_diag::now_ms());
             }
         }
         // pBlock didn't become empty, but we have another empty block - find and free that one.
@@ -8757,12 +8923,37 @@ void BlockVector::Free(Allocation* hAllocation)
             NormalBlock* pLastBlock = m_Blocks.back();
             if (pLastBlock->m_pMetadata->IsEmpty())
             {
-                pBlockToDelete = pLastBlock;
-                m_Blocks.pop_back();
-                m_HasEmptyBlock = false;
+                // Baseline eagerly frees an empty block on a later nonempty
+                // free. A recently admitted spare may survive this heuristic.
+                const bool protectedBlock=pLastBlock==m_LarpRetained;
+                const bool headroom=protectedBlock && LarpHeadroom(budget);
+                const bool keep=headroom &&
+                    placement_diag::age_ms(m_LarpRetainedSince,placement_diag::now_ms())<TexturePolicy::AGE_MS;
+                if (!keep)
+                {
+                    pBlockToDelete = pLastBlock;
+                    trimReason=protectedBlock ? (headroom ? 4 : 2) : 3;
+                    m_Blocks.pop_back();
+                    m_HasEmptyBlock = false;
+                }
+                else m_LarpSuppressedTrim=true;
             }
         }
 
+        if (pBlockToDelete && m_LarpPolicy)
+        {
+            LarpTrimmed(pBlockToDelete,placement_diag::now_ms(),trimReason);
+            if (pBlockToDelete==m_LarpRetained)
+            {
+                releaseProtected=pBlockToDelete->m_pMetadata->GetSize();
+                m_LarpRetained=nullptr;
+                m_LarpRetainedSince=0;
+                m_LarpSuppressedTrim=false;
+                ++m_LarpStats.retention_releases;
+                if (trimReason==2) ++m_LarpStats.retention_released_pressure;
+                else if (trimReason==4) ++m_LarpStats.retention_released_age;
+            }
+        }
         IncrementallySortBlocks();
     }
 
@@ -8771,7 +8962,222 @@ void BlockVector::Free(Allocation* hAllocation)
     if (pBlockToDelete != NULL)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+        if (releaseProtected) m_LarpPolicy->release(releaseProtected);
     }
+}
+
+bool BlockVector::LarpHeadroom(const Budget& budget, UINT64 extra) const
+{
+    return LarpHeadroomResult(budget,extra)==RetentionBudgetResult::Allow;
+}
+
+RetentionBudgetResult BlockVector::LarpHeadroomResult(const Budget& budget, UINT64 extra) const
+{
+    if (!m_LarpPolicy->headroom(budget.BudgetBytes,budget.UsageBytes,extra)) return RetentionBudgetResult::Cached;
+    // Unknown or stale-only budget must not authorize extra retention.
+    return m_LarpPolicy->fresh_headroom_result(extra);
+}
+
+bool BlockVector::LarpRetain(NormalBlock* block, const Budget& budget, UINT64 now)
+{
+    D3D12MA_ASSERT(block->m_pMetadata->IsEmpty());
+    if (m_LarpRetained) { ++m_LarpStats.retention_skipped_already; return false; }
+    if (m_Blocks.size()<=m_MinBlockCount) { ++m_LarpStats.retention_skipped_minimum; return false; }
+    if (placement_diag::age_ms(m_LarpLastGrowth,now)>=TexturePolicy::AGE_MS &&
+        placement_diag::age_ms(m_LarpLastTrim,now)>=TexturePolicy::AGE_MS)
+    {
+        ++m_LarpStats.retention_skipped_history;
+        return false;
+    }
+    const UINT64 bytes=block->m_pMetadata->GetSize();
+    if (!m_LarpPolicy->reserve(bytes))
+    {
+        ++m_LarpStats.retention_denied;
+        ++m_LarpStats.retention_denied_cap;
+        return false;
+    }
+    const auto budgetResult=LarpHeadroomResult(budget,bytes);
+    if (budgetResult!=RetentionBudgetResult::Allow)
+    {
+        m_LarpPolicy->release(bytes);
+        ++m_LarpStats.retention_denied;
+        switch (budgetResult)
+        {
+        case RetentionBudgetResult::Cached: ++m_LarpStats.retention_denied_budget_cached; break;
+        case RetentionBudgetResult::Live: ++m_LarpStats.retention_denied_budget_live; break;
+        case RetentionBudgetResult::Unavailable: ++m_LarpStats.retention_denied_budget_unavailable; break;
+        case RetentionBudgetResult::Stale: ++m_LarpStats.retention_denied_budget_stale; break;
+        case RetentionBudgetResult::Allow: break;
+        }
+        return false;
+    }
+    m_LarpRetained=block;
+    m_LarpRetainedSince=now;
+    m_LarpSuppressedTrim=false;
+    ++m_LarpStats.retention_admits;
+    return true;
+}
+
+void BlockVector::LarpTrimmed(NormalBlock* block, UINT64 now, UINT64 reason)
+{
+    const UINT64 bytes=block->m_pMetadata->GetSize();
+    m_LarpLastTrim=now;
+    m_LarpStats.last_trim_bytes=bytes;
+    m_LarpStats.last_trim_reason=reason;
+    ++m_LarpStats.trims;
+    m_LarpStats.trimmed_bytes+=bytes;
+}
+
+bool BlockVector::LarpMaintain(TexturePoolStats& stats, bool forceTrim)
+{
+    if (!m_LarpPolicy) return false;
+    // A render-thread periodic report must not wait behind native CreateHeap.
+    // The maintenance worker has sampled live budget outside every pool lock.
+    const bool headroom=m_LarpPolicy->retain && !forceTrim && m_LarpPolicy->fresh_headroom();
+    if (!m_Mutex.TryLockWrite()) return false;
+    NormalBlock* discard=nullptr;
+    UINT64 release=0;
+    const UINT64 now=placement_diag::now_ms();
+    if (m_LarpRetained && (forceTrim || !headroom ||
+        placement_diag::age_ms(m_LarpRetainedSince,now)>=TexturePolicy::AGE_MS))
+    {
+        D3D12MA_ASSERT(m_LarpRetained->m_pMetadata->IsEmpty());
+        release=m_LarpRetained->m_pMetadata->GetSize();
+        // Expiring protection alone must not create churn that baseline
+        // would not have incurred. Pressure/force trim may discard the
+        // empty block; age alone discards only a previously deferred trim.
+        if (m_Blocks.size()>m_MinBlockCount && (forceTrim || !headroom || m_LarpSuppressedTrim))
+        {
+            discard=m_LarpRetained;
+            LarpTrimmed(discard,now,forceTrim ? 5 : (!headroom ? 2 : 4));
+            Remove(discard);
+        }
+        m_LarpRetained=nullptr;
+        m_LarpRetainedSince=0;
+        m_LarpSuppressedTrim=false;
+        m_HasEmptyBlock=false;
+        for (size_t i=0;i<m_Blocks.size();++i)
+            if (m_Blocks[i]->m_pMetadata->IsEmpty()) {m_HasEmptyBlock=true;break;}
+        ++m_LarpStats.retention_releases;
+        if (forceTrim) ++m_LarpStats.retention_released_force;
+        else if (!headroom) ++m_LarpStats.retention_released_pressure;
+        else ++m_LarpStats.retention_released_age;
+    }
+    stats=m_LarpStats;
+    stats.retained_bytes=m_LarpRetained ? m_LarpRetained->m_pMetadata->GetSize() : 0;
+    stats.retained_age_ms=placement_diag::age_ms(m_LarpRetainedSince,now);
+    stats.last_trim_age_ms=placement_diag::age_ms(m_LarpLastTrim,now);
+    m_Mutex.UnlockWrite();
+    if (discard)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(),discard);
+        // Keep the cap reservation until the native heap reference is gone.
+    }
+    if (release) m_LarpPolicy->release(release);
+    return true;
+}
+
+bool BlockVector::LarpGap(UINT64 size, UINT64 alignment, UINT64& gap)
+{
+    gap=0;
+    if (m_Algorithm != 0 || !m_Mutex.TryLockWrite()) return false;
+    if (size<=m_PreferredBlockSize)
+    {
+        UINT64 raw=0;
+        alignment=D3D12MA_MAX(alignment,m_MinAllocationAlignment);
+        for (size_t i=0;i<m_Blocks.size();++i)
+            static_cast<BlockMetadata_TLSF*>(m_Blocks[i]->m_pMetadata)->LarpGaps(alignment,raw,gap);
+    }
+    m_Mutex.UnlockWrite();
+    return true;
+}
+
+void BlockVector::LarpBenchmarkSnapshot(UINT64 out[3])
+{
+    MutexLockRead lock(m_Mutex,m_hAllocator->UseMutex());
+    out[0]=m_NextBlockId;
+    out[1]=m_Blocks.size();
+    out[2]=CalcSumBlockSize();
+}
+
+// CI-only consumer at quiescent checkpoints. No extra production counters.
+// The sum of one largest aligned gap per block is a fragmentation proxy,
+// not the amount of memory that can satisfy every possible request.
+void BlockVector::LarpBenchmarkLayout(UINT64 out[9])
+{
+    MutexLockRead lock(m_Mutex,m_hAllocator->UseMutex());
+    ZeroMemory(out,9*sizeof(UINT64));
+    out[0]=m_Blocks.size();
+    for (size_t i=0;i<m_Blocks.size();++i)
+    {
+        const auto* metadata=m_Blocks[i]->m_pMetadata;
+        Statistics stats={};
+        metadata->AddStatistics(stats);
+        out[1]+=metadata->GetSize();
+        out[2]+=stats.AllocationBytes;
+        out[3]+=metadata->GetSumFreeSize();
+        if (metadata->IsEmpty()) out[4]+=metadata->GetSize();
+        if (m_Algorithm==0)
+        {
+            UINT64 raw=0,gap4=0,gap64=0;
+            auto* tlsf=static_cast<const BlockMetadata_TLSF*>(metadata);
+            tlsf->LarpGaps(D3D12MA_MAX(UINT64(4096),m_MinAllocationAlignment),raw,gap4);
+            tlsf->LarpGaps(D3D12MA_MAX(UINT64(65536),m_MinAllocationAlignment),raw,gap64);
+            out[5]=D3D12MA_MAX(out[5],gap4);
+            out[6]=D3D12MA_MAX(out[6],gap64);
+            out[7]+=gap64;
+        }
+    }
+    out[8]=m_LarpRetained ? m_LarpRetained->m_pMetadata->GetSize() : 0;
+}
+
+HRESULT BlockVector::LarpCreateBlock(UINT64 blockSize, size_t* pNewBlockIndex,
+    UINT64 size, UINT64 alignment, const Budget& budget)
+{
+    GrowthObservation o={};
+    if (m_LarpPolicy->diag)
+    {
+        o.pool=m_LarpPool;
+        o.heap_flags=uint64_t(m_HeapFlags);
+        o.request_bytes=size;
+        o.alignment=D3D12MA_MAX(alignment,m_MinAllocationAlignment);
+        o.heap_bytes=blockSize;
+        o.blocks=m_Blocks.size();
+        o.budget=budget.BudgetBytes;
+        o.usage=budget.UsageBytes;
+        o.budget_age_ms=UINT64_MAX;
+        o.budget_live=m_LarpPolicy->read_budget(o.sampled_budget,o.sampled_usage,o.budget_age_ms);
+        o.trim_bytes=m_LarpStats.last_trim_bytes;
+        o.trim_reason=m_LarpStats.last_trim_reason;
+        o.trim_age_ms=placement_diag::age_ms(m_LarpLastTrim,placement_diag::now_ms());
+        o.concurrent_requests=m_LarpEntrants.load(std::memory_order_relaxed);
+        for (size_t i=0;i<m_Blocks.size();++i)
+        {
+            auto* metadata=m_Blocks[i]->m_pMetadata;
+            o.eligible_free+=metadata->GetSumFreeSize();
+            if (m_Algorithm==0)
+                static_cast<BlockMetadata_TLSF*>(metadata)->LarpGaps(o.alignment,o.largest_raw_gap,o.largest_aligned_gap);
+        }
+        // All selected custom-pool blocks share their immutable heap class.
+        // The aligned gap includes debug margin, unlike the raw gap.
+        o.cause=o.blocks==0 ? 4 : o.eligible_free<size+D3D12MA_DEBUG_MARGIN ? 1 :
+            m_Algorithm!=0 ? 0 : o.largest_aligned_gap>=size ? 3 :
+            o.largest_raw_gap>=size+D3D12MA_DEBUG_MARGIN ? 6 : 2;
+    }
+    auto* previous=placement_diag::current_growth;
+    placement_diag::current_growth=&o;
+    const HRESULT hr=CreateBlock(blockSize,pNewBlockIndex);
+    placement_diag::current_growth=previous;
+    if (SUCCEEDED(hr) && m_LarpPolicy->retain) m_LarpLastGrowth=placement_diag::now_ms();
+    if (m_LarpPolicy->diag)
+    {
+        ++m_LarpStats.growth[o.cause];
+        m_LarpStats.growth_us+=o.heap_us;
+        m_LarpStats.growth_bytes+=o.heap_bytes;
+        m_LarpStats.failed+=FAILED(hr) ? 1 : 0;
+        placement_diag::observe(o);
+    }
+    return hr;
 }
 
 HRESULT BlockVector::CreateResource(
@@ -8940,9 +9346,9 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
+    UINT64 freeMemory = UINT64_MAX;
+    Budget budget = {};
     {
-        Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
     }
@@ -9005,7 +9411,8 @@ HRESULT BlockVector::AllocatePage(
         HRESULT hr = E_OUTOFMEMORY;
         if (newBlockSize <= freeMemory || canExceedFreeMemory)
         {
-            hr = CreateBlock(newBlockSize, &newBlockIndex);
+            hr = m_LarpPolicy ? LarpCreateBlock(newBlockSize,&newBlockIndex,size,alignment,budget) :
+                CreateBlock(newBlockSize, &newBlockIndex);
         }
         // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
         if (!m_ExplicitBlockSize)
@@ -9022,7 +9429,8 @@ HRESULT BlockVector::AllocatePage(
                 ++newBlockSizeShift;
                 if (newBlockSize <= freeMemory || canExceedFreeMemory)
                 {
-                    hr = CreateBlock(newBlockSize, &newBlockIndex);
+                    hr = m_LarpPolicy ? LarpCreateBlock(newBlockSize,&newBlockIndex,size,alignment,budget) :
+                        CreateBlock(newBlockSize, &newBlockIndex);
                 }
             }
         }
@@ -9089,7 +9497,17 @@ HRESULT BlockVector::CommitAllocationRequest(
 {
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
+    {
         m_HasEmptyBlock = false;
+        if (pBlock==m_LarpRetained)
+        {
+            m_LarpPolicy->release(pBlock->m_pMetadata->GetSize());
+            m_LarpRetained=nullptr;
+            m_LarpRetainedSince=0;
+            m_LarpSuppressedTrim=false;
+            ++m_LarpStats.retention_hits;
+        }
+    }
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -9992,6 +10410,12 @@ ID3D12Heap* Allocation::GetHeap() const
     }
 }
 
+UINT Allocation::LarpPoolIndex(const void* policy) const
+{
+    return m_PackedData.GetType()==TYPE_PLACED
+        ? m_Placed.block->GetBlockVector()->LarpPoolIndex(policy) : 0xFF;
+}
+
 void Allocation::SetName(LPCWSTR Name)
 {
     FreeName();
@@ -10182,6 +10606,31 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+void Pool::LarpConfigure(void* policy, UINT poolIndex)
+{
+    m_Pimpl->GetBlockVector()->LarpConfigure(static_cast<TexturePolicy*>(policy),poolIndex);
+}
+
+bool Pool::LarpMaintain(void* stats, bool forceTrim)
+{
+    return m_Pimpl->GetBlockVector()->LarpMaintain(*static_cast<TexturePoolStats*>(stats),forceTrim);
+}
+
+bool Pool::LarpGap(UINT64 size, UINT64 alignment, UINT64* alignedGap)
+{
+    return m_Pimpl->GetBlockVector()->LarpGap(size,alignment,*alignedGap);
+}
+
+void Pool::LarpBenchmarkSnapshot(UINT64 out[3])
+{
+    m_Pimpl->GetBlockVector()->LarpBenchmarkSnapshot(out);
+}
+
+void Pool::LarpBenchmarkLayout(UINT64 out[9])
+{
+    m_Pimpl->GetBlockVector()->LarpBenchmarkLayout(out);
 }
 
 void Pool::SetName(LPCWSTR Name)

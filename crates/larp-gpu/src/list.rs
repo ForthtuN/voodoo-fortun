@@ -1167,10 +1167,20 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+mod record_priority;
+pub(crate) use record_priority::record_priority_line;
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    record_priority::recording_priority();
+    reset_recording(this, pipeline)
+}
+
+// The deferred translator replays RESET here, not through the title-facing
+// wrapper, so #6004 never changes the translator workers' priority.
+fn reset_recording(this: This, pipeline: This) -> HRESULT {
     crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");

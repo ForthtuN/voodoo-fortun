@@ -324,6 +324,8 @@ fn main() -> Result<()> {
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
+        #[cfg(vodka_pgo_training)]
+        if error.exit_code() == 0 { larp_core::flush_pgo_profile(); }
         larp_core::logging::flush();
         error.exit()
     });

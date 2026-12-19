@@ -58,6 +58,55 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+#[path = "heap_backing_v341.rs"]
+mod backing_v341;
+pub(crate) use backing_v341::{
+    growth_v33, reserve_v30, trace, UploadAheadError, UploadPreparationAttempt,
+    UploadPreparationResult, reserve_now_ms, note_predicted_demand, report_upload_growth,
+};
+
+// The master flag is fixed for the process. Every physical Upload allocation
+// (including speculative existing-only requests) uses the same backing pool.
+// The existing native allocator remains authoritative for all other kinds.
+#[inline]
+fn tuned_upload() -> bool {
+    crate::perf_flags::heap_tuning()
+}
+
+pub(crate) fn upload_existing(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Option<ID3D12Resource> {
+    if !tuned_upload() { return None; }
+    backing_v341::upload_existing(device, pool, size)
+}
+
+pub(crate) fn upload_existing_v28(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Result<ID3D12Resource, UploadAheadError> {
+    if !tuned_upload() { return Err(UploadAheadError::Failed); }
+    backing_v341::upload_existing_v28(device, pool, size)
+}
+
+pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<(), UploadAheadError> {
+    if !tuned_upload() { return Err(UploadAheadError::Failed); }
+    backing_v341::prepare_upload_heap(device, size)
+}
+
+pub(crate) fn prepare_upload_heap_predicted(
+    device: &ID3D12Device,
+    size: u64,
+    demand_bytes: u64,
+) -> UploadPreparationResult {
+    if !tuned_upload() {
+        return UploadPreparationResult { result: Err(UploadAheadError::Failed), driver_started: false };
+    }
+    backing_v341::prepare_upload_heap_predicted(device, size, demand_bytes)
+}
+
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
@@ -447,6 +496,19 @@ pub(crate) fn second() {
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
+    if tuned_upload() {
+        backing_v341::trim_upload_spares();
+        // The source host reports cumulative heap diagnostics every five seconds.
+        static LAST_REPORT_MS: AtomicU64 = AtomicU64::new(0);
+        let now = reserve_now_ms();
+        let last = LAST_REPORT_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 5000
+            && LAST_REPORT_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            report_upload_growth();
+        }
+        return;
+    }
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
@@ -506,6 +568,12 @@ impl Drop for DeferredBytes<'_> {
     }
 }
 
+// Both the native pool and the tuned upload pool share one driver-release budget.
+fn reserve_heap_release(bytes: u64) -> Option<DeferredBytes<'static>> {
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures())
+}
+
 struct ReleaseBatch {
     heaps: Vec<(Kind, Heap)>,
     reservation: Option<DeferredBytes<'static>>,
@@ -527,9 +595,8 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     use std::sync::{OnceLock, mpsc};
     const REAPER_QUEUE: usize = 8;
     static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
-    static PENDING: AtomicU64 = AtomicU64::new(0);
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
-    let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
+    let reservation = reserve_heap_release(bytes);
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
         return;
@@ -1286,6 +1353,9 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    if kind == Kind::Upload && tuned_upload() {
+        return backing_v341::buffer(device, backing_v341::Kind::Upload, pool, size, state, flags);
+    }
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
@@ -1393,6 +1463,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
+    if kind == Kind::Upload && tuned_upload() { return None; }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -1424,11 +1495,17 @@ pub(crate) fn counts() -> [u64; 5] {
     let heaps = POOLS.iter().map(|p| {
         p.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64
     }).sum();
-    [
+    let mut counts = [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
         COUNT[2].load(Ordering::Relaxed),
         heaps,
         COUNT[3].load(Ordering::Relaxed),
-    ]
+    ];
+    if tuned_upload() {
+        for (total, tuned) in counts.iter_mut().zip(backing_v341::counts()) {
+            *total += tuned;
+        }
+    }
+    counts
 }

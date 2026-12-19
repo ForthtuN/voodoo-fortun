@@ -1192,7 +1192,13 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
+        let started = crate::host::stall_diagnostics().then(std::time::Instant::now);
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+        if let Some(started) = started {
+            tracing::info!(frame = crate::frame::current(), on, count = try_count, result,
+                retain_resources = true, elapsed_us = started.elapsed().as_micros() as u64,
+                "DLSS-G diagnostic: SDK options transition");
+        }
         if dlssg_result_ok(result) {
             if on && try_count < requested {
                 STEPPED_DOWN_MAX.store(try_count, Relaxed);
@@ -1277,7 +1283,23 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     };
     let viewport = viewport();
     // SAFETY: a state of the SDK's layout for it to write; no options.
+    let started = crate::host::stall_diagnostics().then(std::time::Instant::now);
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    if let Some(started) = started {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        // Sample existing state queries, never make an additional SDK call.
+        if let Ok(mut last) = LAST.try_lock() {
+            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(if elapsed_us >= 20_000 { 1 } else { 5 })) {
+                *last = Some(std::time::Instant::now());
+                tracing::info!(frame = crate::frame::current(), result, elapsed_us,
+                    status = state.status, presented = state.num_frames_actually_presented,
+                    estimated_vram_bytes = state.estimated_vram_usage_in_bytes,
+                    input_fence_value = state.last_present_inputs_processing_completion_fence_value,
+                    "DLSS-G diagnostic: SDK state sample");
+            }
+        }
+    }
     if dlssg_result_ok(result) {
         if result == RESULT_WARN_OUT_OF_VRAM {
             static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

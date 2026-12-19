@@ -42,6 +42,39 @@ use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
 
+// Opt-in, gameplay-only timing for slow PSO creation. The key belongs to
+// the producer thread, not to the draws waiting on it.
+use crate::host::stall_diagnostics as stall_diag_enabled;
+
+fn stall_diag_clock() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    (EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64).saturating_add(1)
+}
+
+// Only a slow producer emits its stage samples, including fast cache hits
+// and misses. No per-stage log traffic or allocation when disabled.
+type StallStages = Vec<(&'static str, String, u64)>;
+thread_local! {
+    static STALL_STAGES: std::cell::RefCell<Option<StallStages>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn stall_stage_start() -> Option<Instant> {
+    (stall_diag_enabled() && STALL_STAGES.with(|stages| stages.borrow().is_some())).then(Instant::now)
+}
+
+pub(super) fn stall_stage_end(started: Option<Instant>, stage: &'static str, detail: &str) {
+    if let Some(took) = started.map(|t| t.elapsed()) {
+        if !stall_diag_enabled() {
+            return;
+        }
+        STALL_STAGES.with(|stages| {
+            if let Some(stages) = stages.borrow_mut().as_mut() {
+                stages.push((stage, detail.to_owned(), took.as_micros() as u64));
+            }
+        });
+    }
+}
+
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
 /// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
@@ -361,6 +394,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
+    /// Timestamp of the latest queue entry (diagnostics only; 0 = unknown).
+    queued_at_us: AtomicU64,
     owner: AtomicU64,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
@@ -424,6 +459,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at_us: AtomicU64::new(0),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
@@ -448,6 +484,7 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at_us: AtomicU64::new(0),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
@@ -549,6 +586,7 @@ impl Pending {
         // pipelines bypass warming (`keep_preload`) so their host PSOs are
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
+        let warm_started = stall_stage_start();
         let keep_preload = self.should_preload_keep();
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
@@ -571,6 +609,7 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        stall_stage_end(warm_started, "warm_decision", if skip { "manifest_skip" } else if warming { "warming" } else { "retain_or_requested" });
         let warmed = warm_or_make(
             skip,
             || {
@@ -690,6 +729,12 @@ impl Pending {
     }
 
     fn make_with(&self, make: impl FnOnce(&Self)) {
+        let diag = (stall_diag_enabled() && !startup_active()).then(|| {
+            let queued = self.queued_at_us.load(Ordering::Relaxed);
+            let queue_age_us = if queued == 0 { None } else { Some(stall_diag_clock().saturating_sub(queued)) };
+            let previous = STALL_STAGES.with(|stages| stages.replace(Some(Vec::new())));
+            (Instant::now(), queue_age_us, self.warmed.load(Ordering::Relaxed), crate::frame::current(), previous)
+        });
         // OnceLock leaves an interrupted translation uninitialized. Publish
         // a terminal result for this PSO only. Preserve any existing answer.
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
@@ -712,6 +757,20 @@ impl Pending {
                 panic = message,
                 "host pipeline: compilation panicked, marking this pipeline failed"
             );
+        }
+        if let Some((started, queue_age_us, warmed, started_frame, previous)) = diag {
+            let stages = STALL_STAGES.with(|stages| stages.replace(previous)).unwrap_or_default();
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(100) {
+                let thread = std::thread::current();
+                tracing::info!(key = %self.key, ms = elapsed.as_millis() as u64, ?queue_age_us,
+                    warmed, tier_at_end = self.preload_tier(), quad = self.base.is_some(),
+                    prior_drawn = prior_draws().contains(self.key()), asked_frame_at_end = self.asked.load(Ordering::Relaxed),
+                    started_frame, frame = crate::frame::current(), thread = ?thread.name(), thread_id = ?thread.id(),
+                    published_at_end = self.made.get().is_some_and(Option::is_some), shaders = ?self.shaders,
+                    stages_us = ?stages,
+                    "pipeline diagnostic: slow producer");
+            }
         }
     }
 
@@ -2854,6 +2913,9 @@ impl Queue {
         if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
+        if prev == NOT_QUEUED && stall_diag_enabled() {
+            p.queued_at_us.store(stall_diag_clock(), Ordering::Relaxed);
+        }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -3001,6 +3063,9 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
         || (priority == QUEUED && p.warmed.load(Ordering::Relaxed))
     {
         return false;
+    }
+    if stall_diag_enabled() {
+        p.queued_at_us.store(0, Ordering::Relaxed);
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
     true

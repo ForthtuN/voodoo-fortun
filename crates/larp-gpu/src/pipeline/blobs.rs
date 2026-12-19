@@ -748,13 +748,22 @@ pub(super) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let reading = super::make::stall_stage_start();
+    let cached = read(name);
+    let read_stage = match &cached {
+        Found::Blob(..) => "blob_read_hit",
+        Found::Absent => "blob_read_absent",
+        Found::Damaged => "blob_read_damaged",
+    };
+    super::make::stall_stage_end(reading, read_stage, name);
+    let (found, replace) = match cached {
         Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Attempt { name, cached: Some(&blob) })
             };
+            super::make::stall_stage_end(Some(created), if made.is_ok() { "pso_cached_ok" } else { "pso_cached_refused" }, name);
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -803,10 +812,12 @@ pub(super) fn pipeline(
         }
     };
     let created = Instant::now();
-    let pso = {
+    let made = {
         let _call = call("make", name);
-        create(Attempt { name, cached: None })?
+        create(Attempt { name, cached: None })
     };
+    super::make::stall_stage_end(Some(created), "pso_fresh", &found);
+    let pso = made?;
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::drivercache::uncached_pipeline_created();
@@ -830,6 +841,8 @@ pub(super) fn pipeline(
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    super::make::stall_stage_end(Some(asked), "get_cached_blob", name);
+    let queuing = super::make::stall_stage_start();
     match blob {
         Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
         Ok(_) => {
@@ -841,6 +854,7 @@ pub(super) fn pipeline(
             }
         }
     }
+    super::make::stall_stage_end(queuing, "blob_writer_queue", name);
     Ok(pso)
 }
 

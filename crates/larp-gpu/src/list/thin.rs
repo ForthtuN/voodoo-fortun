@@ -2633,6 +2633,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    super::record_priority::recording_priority();
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     locked_front(this).begin(kind, pipeline);

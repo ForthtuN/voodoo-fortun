@@ -70,6 +70,52 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    "LARP_COMMITTED_RT_PLACED_TEST",
+    "LARP_OPT_RECORD_PRIORITY",
+    "LARP_HEAP_TUNING",
+    "LARP_HEAP_V27",
+    "LARP_HEAP_V28",
+    "LARP_HEAP_V28_PRECREATE",
+    "LARP_HEAP_V29",
+    "LARP_HEAP_V29_FAST_FIT",
+    "LARP_HEAP_FAST_EXISTS",
+    "LARP_HEAP_ARENA_SINGLEFLIGHT",
+    "LARP_HEAP_V30_HEAPFEED",
+    "LARP_HEAP_V30_PREDICT",
+    "LARP_HEAP_V30_ADAPTIVE",
+    "LARP_HEAP_V30_STANDBY",
+    "LARP_HEAP_V32_JOIN_GROWTH",
+    "LARP_HEAP_V33_TEXTURE_RETENTION",
+    "LARP_HEAP_V33_CROSS_GROWTH",
+    "LARP_HEAP_V33_BATCH_DIAG",
+    "LARP_HEAP_V34_TEXTURE_CROSS_POOL",
+    "LARP_HEAP_V34_TEXTURE_CROSS_0_TO_2",
+    "LARP_HEAP_V34_TEXTURE_CROSS_2_TO_0",
+    "LARP_HEAP_V34_TEXTURE_SMALL_RESERVE",
+    "LARP_HEAP_V34_TEXTURE_UNIFIED_POOL",
+    "LARP_HEAP_V34_PLACEMENT",
+    "LARP_HEAP_V341_LATENCY",
+    "LARP_HEAP_V341_BACKING_FORECAST",
+    "LARP_HEAP_V341_PRECREATE",
+    "LARP_HEAP_V341_WORKER",
+    "LARP_HEAP_V341_REEVAL",
+    "LARP_PERF_5496",
+    "LARP_HEAP_SCRATCH_PRESSURE_HOLD",
+    "LARP_HEAP_SCRATCH_EMPTY_CARD_FASTPATH",
+    "LARP_HEAP_PRIORITY_GROWTH",
+    "LARP_HEAP_SPLIT_POOLS",
+    "LARP_VRAM_HEAP_FIX",
+    "LARP_HEAP_SEARCH_DIAG",
+    "LARP_HEAP_LOCK_DIAG",
+    "LARP_HEAP_ARENA_DIAG",
+    "LARP_HEAP_V30_DIAG",
+    "LARP_HEAP_V30_TRACE",
+    "LARP_HEAP_V31_DIAG",
+    "LARP_HEAP_V31_GROWTH_DIAG",
+    "LARP_HEAP_V31_PLACEMENT_DIAG",
+    "LARP_HEAP_V31_TRACE",
+    "LARP_HEAP_V32_TRACE",
+    "LARP_HEAP_V33_TEXTURE_DIAG",
     "LARP_LOADED_DETILE",
     "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
@@ -118,6 +164,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CORES",
     "LARP_AUDIO_CORES",
     "LARP_AUDIO_LOGICAL_CAP",
+    "LARP_AUDIO_PRIORITY",
     "LARP_AUDIO_MMCSS",
     "LARP_AUDIO_TIMING",
     "LARP_MIXER_CADENCE",
@@ -197,6 +244,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
     "LARP_STALL_S",
+    "LARP_STALL_DIAGNOSTICS",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
@@ -1015,6 +1063,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_COMMITTED_RT_PLACED_TEST", "LARP_OPT_RECORD_PRIORITY",
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
@@ -1066,6 +1115,7 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
+            "LARP_COMMITTED_RT_PLACED_TEST", "LARP_OPT_RECORD_PRIORITY",
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
@@ -1073,6 +1123,7 @@ mod tests {
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
+            "LARP_AUDIO_PRIORITY",
             "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
             "LARP_AUDIO_MMCSS", "LARP_AUDIO_TIMING",
             "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
@@ -1092,6 +1143,7 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
             "LARP_MEM_LOG", "LARP_LOG_FILE",
+            "LARP_STALL_DIAGNOSTICS",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
@@ -1124,10 +1176,28 @@ mod tests {
             "LARP_FSR_PATH_EXTRA",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
+            "LARP_STALL_DIAGNOSTICS_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn heap_profile_only_changes_runtime_identity() {
+        let base = parts();
+        let identity = base.identity();
+        let profile = include_str!("../../../../scripts/heap-v341.psd1");
+        for line in profile.lines() {
+            let Some((key, _)) = line.trim().split_once('=') else { continue };
+            let key = key.trim();
+            if !key.starts_with("LARP_") { continue; }
+            for value in ["0", "1", "64"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(changed.identity(), identity, "{key}={value} invalidated warm manifest");
+            }
         }
     }
 

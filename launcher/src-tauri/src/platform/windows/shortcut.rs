@@ -35,6 +35,13 @@ pub(crate) const NAME: &str = "VODKA.lnk";
 pub(crate) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");
 const PLAY: &str = "Play VODKA";
 
+fn same_canonical_path(left: &Path, right: &Path) -> bool {
+    left.canonicalize()
+        .ok()
+        .zip(right.canonicalize().ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
 fn with_link<T>(action: impl FnOnce(&IShellLinkW, &IPersistFile) -> Result<T>) -> Result<T> {
     struct Apartment;
     impl Drop for Apartment {
@@ -83,7 +90,10 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
             link.GetArguments(&mut args)?;
             link.GetDescription(&mut description)?;
         }
-        if Path::new(&string(&target)) != exe {
+        // Shell Link may expand an 8.3 path (for example RUNNER~1) to its
+        // long Windows path when reading it back. Compare canonical paths so
+        // target, icon and working directory survive that normalization.
+        if !same_canonical_path(Path::new(&string(&target)), exe) {
             return Ok(None);
         }
         let args = string(&args);
@@ -102,9 +112,11 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
             link.GetWorkingDirectory(&mut folder)?;
             link.GetIconLocation(&mut icon, &mut index)?;
             let flags = link.cast::<IShellLinkDataList>()?.GetFlags()?;
-            Ok((Path::new(&string(&icon)) == exe
+            Ok((same_canonical_path(Path::new(&string(&icon)), exe)
                 && index == 0
-                && Some(Path::new(&string(&folder))) == exe.parent()
+                && exe
+                    .parent()
+                    .is_some_and(|parent| same_canonical_path(Path::new(&string(&folder)), parent))
                 && link.GetHotkey()? == 0
                 && link.GetShowCmd()? == SW_SHOWNORMAL
                 && flags & SLDF_RUNAS_USER.0 as u32 == 0)

@@ -2210,7 +2210,7 @@ pub(crate) const HITCH_PRESENT: usize = 0;
 pub(crate) const HITCH_DLSSFG: usize = 1;
 pub(crate) const HITCH_PREP: usize = 2;
 pub(crate) const HITCH_PRE_PREP: usize = 3;
-pub(crate) const HITCH_GPU_WAIT: usize = 4;
+const HITCH_GPU_SYNC: usize = 4;
 pub(crate) const HITCH_THIN_WAIT: usize = 5;
 pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
@@ -2218,8 +2218,19 @@ pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 /// Aggregate CPU residency fence waits, charged to the frame where each completes.
 pub(crate) const HITCH_RESIDENCY: usize = 10;
-static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+// One counter for each relay wait reason (WHY_*). Synchronous submissions
+// use HITCH_GPU_SYNC; summing at the sample preserves the legacy total.
+const HITCH_RELAY_BASE: usize = 11;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_RELAY_BASE + 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_RELAY_BASE + 11];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in detailed PSO and Streamline diagnostics; the existing hitch
+/// counters stay available independently of this flag.
+pub(crate) fn stall_diagnostics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STALL_DIAGNOSTICS").is_ok_and(|v| v == "1"))
+}
 
 /// Counted with the reports off too: [`crate::reflex::frame_load`] reads
 /// the frame's waits.
@@ -5183,14 +5194,40 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    let experiment = crate::cardmem::perf_5496_enabled();
+    let on_card = if experiment {
+        if host.card_mapped_supported() {
+            match scratch_budget::reserve(size) {
+                Some(guard) => host.card_mapped_buffer(Pool::Bind, size).inspect(|_| guard.commit()),
+                None => {
+                    scratch_budget::note(2, 1, size);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        host.card_mapped_buffer(Pool::Bind, size)
+    };
+    if let Some(made) = on_card {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+        if experiment {
+            scratch_budget::note(0, 1, size);
+        }
         return Some(made);
     }
-    host.upload_buffer(Pool::Bind, size)
+    host.upload_buffer(Pool::Bind, size).inspect(|_| {
+        if experiment {
+            scratch_budget::note(1, 1, size);
+        }
+    })
 }
+
+#[path = "host/scratch_budget.rs"]
+mod scratch_budget;
 
 /// The two sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
@@ -5256,12 +5293,16 @@ impl<T> Spare<T> {
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        self.give_filtered(chunks, |_| false);
+    }
+
+    fn give_filtered(&mut self, chunks: &mut Vec<(T, u64)>, mut reject: impl FnMut(&T) -> bool) {
         let cap = self.cap;
-        let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > cap.saturating_sub(self.bytes) {
+        let kept = chunks.extract_if(.., |(chunk, size)| {
+            if reject(chunk) || !matches!(*size, SCRATCH_FIRST | SCRATCH_CHUNK) || *size > cap.saturating_sub(self.bytes) {
                 return false;
             }
-            self.bytes += size;
+            self.bytes += *size;
             true
         });
         for (chunk, size) in kept {
@@ -5480,7 +5521,12 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        if crate::cardmem::perf_5496_enabled() {
+            scratch_budget::give(chunks, &SPARE, &ALIVE, |chunk| chunk.card, crate::cardmem::over_target,
+                crate::perf_flags::heap_scratch_empty_card_fastpath());
+        } else {
+            give_chunks_to(chunks, &SPARE, &ALIVE);
+        }
     }
 }
 
@@ -9430,7 +9476,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
-    note_hitch_us(HITCH_GPU_WAIT, us);
+    note_hitch_us(HITCH_RELAY_BASE + why.min(10), us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -14444,7 +14490,7 @@ impl Host {
         SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
-        note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        note_hitch_us(HITCH_GPU_SYNC, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -17834,6 +17880,45 @@ impl Host {
         }
     }
 
+    /// Optional worker-only allocation from existing free Upload capacity.
+    /// No new heap, no committed fallback, no mandatory refusal latch.
+    pub(crate) fn upload_buffer_ahead(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let buffer = crate::heaps::upload_existing(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole. Publish only after mapping.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Some((buffer, data.cast()))
+    }
+
+    /// Keep NoFit distinct from actual creation or mapping failure.
+    pub(crate) fn upload_buffer_ahead_v28(
+        &self, size: u64,
+    ) -> Result<(ID3D12Resource, *mut u8), crate::heaps::UploadAheadError> {
+        let buffer = crate::heaps::upload_existing_v28(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live upload buffer, mapped whole, not previously published.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }
+            .map_err(|_| crate::heaps::UploadAheadError::Failed)?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Ok((buffer, data.cast()))
+    }
+
+    pub(crate) fn prepare_upload_heap_ahead(&self, size: u64) -> Result<(), crate::heaps::UploadAheadError> {
+        crate::heaps::prepare_upload_heap(&self.device, size)
+    }
+
+    pub(crate) fn prepare_upload_heap_predicted(
+        &self, size: u64, demand_bytes: u64,
+    ) -> crate::heaps::UploadPreparationResult {
+        crate::heaps::prepare_upload_heap_predicted(&self.device, size, demand_bytes)
+    }
+
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -18309,13 +18394,25 @@ impl Meter {
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
+                let relay_us = h_us[HITCH_RELAY_BASE..].iter().sum::<u64>();
+                let relay_ms = |why: usize| h_us[HITCH_RELAY_BASE + why] as f64 / 1e3;
                 tracing::warn!(
+                    frame = crate::frame::current(),
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
-                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                    gpu_wait_ms = format_args!("{:.1}", (h_us[HITCH_GPU_SYNC] + relay_us) as f64 / 1e3),
+                    gpu_sync_ms = format_args!("{:.1}", h_us[HITCH_GPU_SYNC] as f64 / 1e3),
+                    gpu_relay_ms = format_args!("{:.1}", relay_us as f64 / 1e3),
+                    relay_sync_ms = format_args!("{:.1}", relay_ms(WHY_SYNC)),
+                    relay_value_ms = format_args!("{:.1}", relay_ms(WHY_VALUE)),
+                    relay_stale_ms = format_args!("{:.1}", relay_ms(WHY_STALE)),
+                    relay_read_ms = format_args!("{:.1}", relay_ms(WHY_READ)),
+                    relay_run_ms = format_args!("{:.1}", relay_ms(WHY_RUN)),
+                    relay_most_ms = format_args!("{:.1}", relay_ms(WHY_MOST)),
+                    relay_fence_ms = format_args!("{:.1}", relay_ms(WHY_FENCE)),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
@@ -18330,6 +18427,25 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if stall_diagnostics() && h_us[HITCH_GPU_SYNC] + relay_us >= 60_000 {
+                    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                    if let Ok(mut last) = LAST.try_lock() {
+                        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+                            *last = Some(std::time::Instant::now());
+                            if let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) {
+                                let began = std::time::Instant::now();
+                                let signalled = host.signalled.each_ref().map(|f| f.load(Ordering::Acquire));
+                                // SAFETY: read-only queries on our live fences.
+                                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                                let memory = host.video_memory_groups();
+                                tracing::info!(frame = crate::frame::current(), ?signalled, ?completed,
+                                    memory_groups_bytes = ?memory, fg = ?crate::dlssfg::running(),
+                                    generated_each = crate::dlssfg::generated_each(), query_us = began.elapsed().as_micros() as u64,
+                                    "GPU diagnostic: post-hitch queue and memory snapshot (graphics, compute)");
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
@@ -18494,7 +18610,15 @@ impl Meter {
         evidence_sample(interval_frames, interval_draws, dropped_count, indirect_count, gpu_percent);
         crate::overlay::perf::second(gpu_percent, copy_mb);
         crate::hostmem::second();
+        crate::placedrt::second();
+        if crate::cardmem::perf_5496_enabled() {
+            scratch_budget::report();
+        }
         crate::heaps::second();
+        if crate::perf_flags::heap_tuning() {
+            crate::texevents::report_upload_ahead();
+            crate::texheap::report_placement_diag();
+        }
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
@@ -18674,6 +18798,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::record_priority_line();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

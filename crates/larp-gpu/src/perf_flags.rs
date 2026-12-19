@@ -4,6 +4,9 @@
 
 use std::sync::OnceLock;
 
+mod heap_v341;
+pub(crate) use heap_v341::*;
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {

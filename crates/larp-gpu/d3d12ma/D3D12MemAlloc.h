@@ -304,6 +304,13 @@ enum ALLOCATION_FLAGS
     */
     ALLOCATION_FLAG_CAN_ALIAS = 0x10,
 
+    // Larp internal: optional single existing-pool probe. Must be used
+    // with NEVER_ALLOCATE; E_PENDING means the pool lock was busy.
+    ALLOCATION_FLAG_LARP_TRY_EXISTING = 0x20,
+    // Larp internal: leave an aggregate free-space floor in the small pool
+    // when an ordinary allocation borrows from it (existing-only probe).
+    ALLOCATION_FLAG_LARP_SMALL_RESERVE = 0x40,
+
     /** %Allocation strategy that chooses smallest possible free range for the allocation
     to minimize memory usage and fragmentation, possibly at the expense of allocation time.
     */
@@ -321,6 +328,18 @@ enum ALLOCATION_FLAGS
     */
     ALLOCATION_FLAG_STRATEGY_MIN_OFFSET = 0x0004000,
 
+    // Larp opt-in: inspect up to eight holes in the nearest TLSF bucket,
+    // then continue the original MIN_MEMORY search if none fits.
+    ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED = 0x00080000,
+    ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED2 = 0x00100000,
+    ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED4 = 0x00200000,
+    ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED16 = 0x00400000,
+    ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED_MASK =
+        ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED |
+        ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED2 |
+        ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED4 |
+        ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED16,
+
     /// Alias to #ALLOCATION_FLAG_STRATEGY_MIN_MEMORY.
     ALLOCATION_FLAG_STRATEGY_BEST_FIT = ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
     /// Alias to #ALLOCATION_FLAG_STRATEGY_MIN_TIME.
@@ -330,7 +349,8 @@ enum ALLOCATION_FLAGS
     ALLOCATION_FLAG_STRATEGY_MASK =
         ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
         ALLOCATION_FLAG_STRATEGY_MIN_TIME |
-        ALLOCATION_FLAG_STRATEGY_MIN_OFFSET,
+        ALLOCATION_FLAG_STRATEGY_MIN_OFFSET |
+        ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED_MASK,
 };
 
 /// \brief Parameters of created D3D12MA::Allocation object. To be used with Allocator::CreateResource.
@@ -565,6 +585,9 @@ public:
     If the Allocation represents committed resource with implicit heap, returns NULL.
     */
     ID3D12Heap* GetHeap() const;
+
+    // Actual owning pool index, validated against the immutable shim policy.
+    UINT LarpPoolIndex(const void* policy) const;
 
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
@@ -1018,6 +1041,16 @@ public:
     \param[out] pStats %Statistics of the current pool.
     */
     void CalculateStatistics(DetailedStatistics* pStats);
+
+    // LARP internal extension; policy is owned by the shim and outlives pools.
+    // Configure before publication; report/trim is nonblocking on busy pools.
+    void LarpConfigure(void* policy, UINT poolIndex);
+    bool LarpMaintain(void* stats, bool forceTrim);
+    bool LarpGap(UINT64 size, UINT64 alignment, UINT64* alignedGap);
+    // Read-only benchmark snapshot: existing CreateBlock attempt ID, count,
+    // and bytes. Does not enable placement diagnostics or touch hot paths.
+    void LarpBenchmarkSnapshot(UINT64 out[3]);
+    void LarpBenchmarkLayout(UINT64 out[9]);
 
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 

@@ -249,6 +249,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(code as u32);
+    if code == 0 { larp_core::flush_pgo_profile(); }
     host::exit(code)
 }
 
@@ -354,6 +355,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
         larp_gpu::dlss::nr::clean_exit(code);
+        if code == 0 { larp_core::flush_pgo_profile(); }
         larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)

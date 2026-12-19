@@ -843,7 +843,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new_heapfeed("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -852,6 +852,95 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
 });
+
+// Only mandatory staging arena growth, never dedicated allocations or
+// drains. Acquired outside FEED and released before the source copy.
+static ARENA_GROWTH: Mutex<()> = Mutex::new(());
+// A Vodka shard owns a separate staging pool. Coordinate creators of the
+// same pool only; never serialize unrelated shard or coalescer work.
+static SHARD_ARENA_GROWTH: [Mutex<()>; MAX_SHARDS] = [const { Mutex::new(()) }; MAX_SHARDS];
+static ARENA_GATE_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// acquisitions, contended, wait_ns, max_wait_ns, reused, actual arena makes,
+// hold_ns, max_hold_ns.
+
+struct GrowthGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    held: Option<std::time::Instant>,
+    made_requested: bool,
+}
+
+impl Drop for GrowthGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held {
+            let ns = held.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            ARENA_GATE_COUNTS[6].fetch_add(ns, Ordering::Relaxed);
+            ARENA_GATE_COUNTS[7].fetch_max(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+type ArenaGrowth = GrowthGuard<'static>;
+
+fn lock_arena_growth(gate: &'static Mutex<()>) -> ArenaGrowth {
+    let start = crate::perf_flags::heap_arena_diag().then(std::time::Instant::now);
+    let (guard, contended) = match gate.try_lock() {
+        Ok(g) => (g, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => {
+
+            (gate.lock().unwrap_or_else(|e| e.into_inner()), true)
+        }
+    };
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        ARENA_GATE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        ARENA_GATE_COUNTS[1].fetch_add(u64::from(contended), Ordering::Relaxed);
+        ARENA_GATE_COUNTS[2].fetch_add(ns, Ordering::Relaxed);
+        ARENA_GATE_COUNTS[3].fetch_max(ns, Ordering::Relaxed);
+    }
+    GrowthGuard { _guard: guard, held: start.map(|_| std::time::Instant::now()), made_requested: false }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrowthAction { Recheck, MakeArena, MakeUngated }
+
+fn growth_action(coordinate: bool, arena: bool, has_gate: bool) -> GrowthAction {
+    match (coordinate && arena, has_gate) {
+        (true, false) => GrowthAction::Recheck,
+        (true, true) => GrowthAction::MakeArena,
+        (false, _) => GrowthAction::MakeUngated,
+    }
+}
+
+fn release_growth(growth: &mut Option<ArenaGrowth>) {
+    if growth.as_ref().is_some_and(|g| !g.made_requested) && crate::perf_flags::heap_arena_diag() {
+        ARENA_GATE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    drop(growth.take());
+}
+
+// Called after unlocking the staging user's queue. True means recheck the
+// same unprocessed demand after acquiring the growth gate; the old Want
+// is no longer authoritative. Dedicated uploads bypass the gate.
+fn growth_recheck(coordinate: bool, want: &Want, growth: &mut Option<ArenaGrowth>, gate: &'static Mutex<()>) -> bool {
+    match growth_action(coordinate, want.is_arena(), growth.is_some()) {
+        GrowthAction::Recheck => {
+            *growth = Some(lock_arena_growth(gate));
+            true
+        }
+        GrowthAction::MakeArena => {
+            if let Some(g) = growth.as_mut() { g.made_requested = true; }
+            if crate::perf_flags::heap_arena_diag() {
+                ARENA_GATE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+        GrowthAction::MakeUngated => {
+            drop(growth.take());
+            false
+        }
+    }
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1054,7 +1143,13 @@ impl Feed {
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
-    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+    /// The growth gate is released immediately after the first successful cut
+    /// reserves staging capacity, not after the subsequent copies/coalescing.
+    fn flush_pending(
+        &mut self,
+        made: &mut Option<Made>,
+        growth: &mut Option<ArenaGrowth>,
+    ) -> Result<(), Want> {
         if self.pending_small.is_empty() {
             return Ok(());
         }
@@ -1106,6 +1201,10 @@ impl Feed {
                     return Err(want);
                 }
             };
+            // A successful cut has reserved its staging capacity. Do not keep
+            // serializing unrelated creators while the remaining blocks are
+            // copied; a later cut may still miss and be retried independently.
+            release_growth(growth);
             let data = piece.data;
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
@@ -1205,13 +1304,15 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, logical_cut: &mut LogicalCut, growth: &mut Option<ArenaGrowth>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
+            logical_cut.finish(false);
             if self.scratch.len() + byte_len > SCRATCH_CAP {
-                self.flush_pending(made)?;
+                self.flush_pending(made, growth)?;
             }
+            release_growth(growth);
             let scratch_off = append_taken(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
@@ -1245,7 +1346,7 @@ impl Feed {
                 pad,
             )
         {
-            self.flush_pending(made)?;
+            self.flush_pending(made, growth)?;
         }
         let at = rel_from;
         let len = byte_len as u64;
@@ -1255,9 +1356,16 @@ impl Feed {
             Some((data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
+            logical_cut.finish(false);
+            release_growth(growth);
             data
         } else {
+            logical_cut.begin(start, from, to);
             let piece = self.staging.cut_from(len, made)?;
+            logical_cut.finish(true);
+            // Publish/reserve the cut before releasing the growth gate.
+            // FEED still serializes its queued copy and source bytes.
+            release_growth(growth);
             let data = piece.data;
             self.push_queued(piece, at, len);
             data
@@ -1293,13 +1401,14 @@ impl Feed {
         to: usize,
         made: &mut Option<Made>,
         later: &mut InPlace,
+        growth: &mut Option<ArenaGrowth>,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
         // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        self.flush_pending(made, growth)?;
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
@@ -1319,6 +1428,40 @@ impl Feed {
         later.push((from, dst, to - from));
         Ok(true)
     }
+}
+
+// Record the eligible range before any staging decision. Its identity
+// survives the unlocked retry; a changed cards_own split cancels it rather
+// than silently counting a new attempt as original demand.
+#[derive(Default)]
+struct LogicalCut {
+    pending: Option<(usize,usize,u64)>,
+}
+
+impl LogicalCut {
+    fn begin(&mut self, start: usize, from: usize, to: usize) {
+        use crate::heaps::trace;
+        if self.pending.is_some_and(|(a,b,_)| a==from && b==to) { return; }
+        self.finish(false);
+        let parent=trace::current_id();
+        if parent==0 { return; }
+        let id=trace::id();
+        let len=(to-from) as u64;
+        let kind=if len<=crate::staging::ARENA_PIECE_MOST {6} else {7};
+        trace::event(trace::Event::LogicalCut,parent,id,(from-start) as u64,len,kind);
+        self.pending=Some((from,to,id));
+    }
+
+    fn finish(&mut self, success: bool) {
+        use crate::heaps::trace;
+        if let Some((_,_,id))=self.pending.take() {
+            trace::event(trace::Event::LogicalCutEnd,id,u64::from(success),0,0,0);
+        }
+    }
+}
+
+impl Drop for LogicalCut {
+    fn drop(&mut self) { self.finish(false); }
 }
 
 /// Cache-line-isolated counter for cross-shard copy ordering so hot `SEQ`
@@ -1387,7 +1530,7 @@ struct SubmitCoalescer {
 }
 
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
-    staging: Staging::new("upload memory of the fed graphics heap (coalesced)", uploads_made),
+    staging: Staging::new_heapfeed("upload memory of the fed graphics heap (coalesced)", uploads_made),
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
@@ -1622,7 +1765,7 @@ impl ChunkStaging for SubmitUploads<'_> {
             match self.staging.cut_from(bytes as u64, self.made) {
                 Ok(piece) => break piece,
                 Err(want) => {
-                    drop(self.made.take());
+                    drop_unconsumed(self.made.take());
                     *self.made = Some(want.make()?);
                 }
             }
@@ -1764,7 +1907,7 @@ static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
 impl Shard {
     fn new() -> Self {
         Self {
-            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            staging: Staging::new_heapfeed("upload memory of the fed graphics heap", uploads_made),
             queued: Vec::new(),
             pending_small: Vec::new(),
             scratch: Vec::new(),
@@ -1853,7 +1996,7 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
 /// [`written`] through this thread's shard, the heap made (`[start, stop)`
 /// already loaded from `RANGE` by [`written`], `stop != 0`):
 /// false when the shards are off (the caller goes the feed's way).
-fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
+fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event: Event, logical: &mut crate::heaps::trace::Scope) -> bool {
     // Direct marks are ordered under the feed lock. Check after range publication.
     if direct::in_use() || !outside_lock() {
         return false;
@@ -1865,6 +2008,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     }
     let (from, to) = (address.max(start), end.min(stop));
     if from >= to {
+        logical.success();
         return true;
     }
     let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
@@ -1881,6 +2025,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);
         if split.is_empty() {
+            logical.success();
             return true;
         }
         split.as_slice()
@@ -1897,6 +2042,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     } else {
         stage_pieces(held, index, start, pieces, event, limit);
     }
+    logical.success();
     true
 }
 
@@ -1919,7 +2065,10 @@ fn stage_pieces(
 ) {
     let mut first = Some(first);
     let writing = &SHARD_WRITING[index].0;
+    let coordinate = crate::perf_flags::heap_v30_heapfeed();
     let mut made: Option<Made> = None;
+    let mut growth: Option<ArenaGrowth> = None;
+    let mut logical_cut = LogicalCut::default();
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
     while i < pieces.len() {
@@ -1931,11 +2080,16 @@ fn stage_pieces(
                 let (a, b) = pieces[i];
                 let byte_len = b - a;
                 if byte_len <= limit && s.snapshot(index, start, a, byte_len, event) {
+                    logical_cut.finish(false);
+                    release_growth(&mut growth);
                     i += 1;
                     continue;
                 }
+                logical_cut.begin(start, a, b);
                 match s.staging.cut_from(byte_len as u64, &mut made) {
                     Ok(Piece { buffer, offset, data, arena }) => {
+                        logical_cut.finish(true);
+                        release_growth(&mut growth);
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
                         let (at, len) = ((a - start) as u64, byte_len as u64);
@@ -1978,15 +2132,22 @@ fn stage_pieces(
                 p.take();
             }
         }
-        drop(made.take());
+        if made.is_some() {
+            drop(growth.take());
+            drop_unconsumed(made.take());
+        }
         if let Some(w) = want {
+            if growth_recheck(coordinate, &w, &mut growth, &SHARD_ARENA_GROWTH[index]) { continue; }
             match w.make() {
                 Some(m) => made = Some(m),
                 None => {
+                    drop(growth.take());
                     no_upload_memory();
                     return;
                 }
             }
+        } else {
+            drop(growth.take());
         }
     }
 }
@@ -2196,6 +2357,12 @@ fn waited_long(waited: std::time::Duration) {
     });
 }
 
+// Uninstalled successful allocations are abandoned; installed spares are not.
+fn drop_unconsumed(made: Option<Made>) {
+    if let Some(m) = &made { m.note_heapfeed_abandoned(); }
+    drop(made);
+}
+
 /// No upload memory could be made for a range of the heap: it did not go
 /// up (said once).
 fn no_upload_memory() {
@@ -2250,7 +2417,10 @@ fn first_fill<E>(
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
 pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
+    let _ = crate::perf_flags::heap_arena_diag();
     let (start, len) = shadow.span();
+    let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len);
+    let mut logical_cut = LogicalCut::default();
     let (start, end) = (start as usize, (start + len) as usize);
     let version = mapped_fill(shadow, start, end - start);
     let mut made: Option<Made> = None;
@@ -2258,7 +2428,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         let mut feed = feed();
         if feed.heap.is_some() {
             drop(feed);
-            drop(made);
+            drop_unconsumed(made);
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -2266,7 +2436,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         let filled = match first_fill(version, feed.before_fill, direct::post_cut(), || {
-            feed.queue(start, start, end, &mut made)
+            feed.queue(start, start, end, &mut made, &mut logical_cut, &mut None)
         }) {
             Ok(filled) => filled,
             Err(want) => {
@@ -2275,7 +2445,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                     feed.model = None;
                 }
                 drop(feed);
-                drop(made.take());
+                drop_unconsumed(made.take());
                 let Some(m) = want.make() else {
                     no_upload_memory();
                     return false;
@@ -2311,7 +2481,8 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
-        drop(made);
+        logical.success();
+        drop_unconsumed(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements; nothing compared, nothing fetched back, no guards"
@@ -2443,14 +2614,18 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len as u64);
     // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
-    if stop != 0 && written_sharded(address, end, start, stop, event) {
+    if stop != 0 && written_sharded(address, end, start, stop, event, &mut logical) {
         return;
     }
+    let coordinate = crate::perf_flags::heap_v30_heapfeed();
+    let mut logical_cut = LogicalCut::default();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
     let mut made: Option<Made> = None;
+    let mut growth: Option<ArenaGrowth> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
@@ -2461,7 +2636,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
-            drop(made);
+            drop(growth.take());
+            drop_unconsumed(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
             return;
@@ -2473,7 +2649,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place, &mut growth) {
                     Ok(direct) => direct,
                     Err(want) => {
                         wanted = Some((want, a));
@@ -2481,13 +2657,17 @@ pub fn written(address: usize, len: usize, event: Event) {
                     }
                 };
                 if !direct {
-                    match feed.queue(start, a, b, &mut made) {
+                    match feed.queue(start, a, b, &mut made, &mut logical_cut, &mut growth) {
                         Ok(()) => {}
                         Err(want) => {
                             wanted = Some((want, a));
                             break;
                         }
                     }
+                }
+                if direct {
+                    logical_cut.finish(false);
+                    release_growth(&mut growth);
                 }
                 {
                     kept += b - a;
@@ -2532,16 +2712,26 @@ pub fn written(address: usize, len: usize, event: Event) {
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        if made.is_some() {
+            drop(growth.take());
+            drop_unconsumed(made.take());
+        }
+        let Some((want, a)) = wanted else {
+            drop(growth.take());
+            logical_cut.finish(false);
+            logical.success();
+            return;
+        };
+        at = a;
+        if growth_recheck(coordinate, &want, &mut growth, &ARENA_GROWTH) { continue; }
         match want.make() {
             Some(m) => made = Some(m),
             None => {
+                drop(growth.take());
                 no_upload_memory();
                 return;
             }
         }
-        at = a;
     }
 }
 
@@ -3485,6 +3675,13 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    crate::staging::report_heapfeed_allocations();
+    if crate::perf_flags::heap_arena_diag() {
+        let [acquires, contended, wait_ns, max_wait_ns, reused, makes, hold_ns, max_hold_ns] =
+            ARENA_GATE_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(acquires, contended, wait_ns, max_wait_ns, reused, makes, hold_ns, max_hold_ns,
+            "heapfeed arena growth cumulative");
+    }
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -3654,18 +3851,26 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     let mut queued = SPARE.take();
     let mut made = None;
+    let coordinate = crate::perf_flags::heap_v30_heapfeed();
+    let mut growth: Option<ArenaGrowth> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
         let held = FeedTimer::start();
-        let Err(want) = guard.flush_pending(&mut made) else {
+        let Err(want) = guard.flush_pending(&mut made, &mut growth) else {
+            release_growth(&mut growth);
             break (guard, held);
         };
         drop(guard);
         held.finish();
-        drop(made.take());
+        if made.is_some() {
+            drop(growth.take());
+            drop_unconsumed(made.take());
+        }
+        if growth_recheck(coordinate, &want, &mut growth, &ARENA_GROWTH) { continue; }
         match want.make() {
             Some(upload) => made = Some(upload),
             None => {
+                drop(growth.take());
                 no_upload_memory();
                 // Leave the unflushed writes buffered for the next drain.
                 let guard = feed();
@@ -3687,7 +3892,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     held.finish();
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
-        drop(made);
+        drop_unconsumed(made);
         writers_done(generation);
         SPARE.set(queued);
         return;
@@ -3805,7 +4010,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         clear_submit_batch(conflict_seqs);
     }
     drop(sc);
-    drop(made);
+    drop_unconsumed(made);
     writers_done(generation);
     if queued.is_empty() {
         CHUNKS.set(chunks);
@@ -4608,6 +4813,45 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_growth_rechecks_only_when_coordinating_arena_misses() {
+        assert_eq!(growth_action(false, true, false), GrowthAction::MakeUngated);
+        assert_eq!(growth_action(true, true, false), GrowthAction::Recheck);
+        assert_eq!(growth_action(true, true, true), GrowthAction::MakeArena);
+        assert_eq!(growth_action(true, false, true), GrowthAction::MakeUngated);
+    }
+
+    #[test]
+    fn failed_make_drops_growth_guard() {
+        fn fail(gate: GrowthGuard<'_>) -> Option<()> {
+            let _gate = gate;
+            None::<()>?;
+            Some(())
+        }
+        let gate = Mutex::new(());
+        assert!(fail(GrowthGuard { _guard: gate.lock().unwrap(), held: None, made_requested: false }).is_none());
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn growth_recheck_resumes_at_failed_cursor_with_current_ranges_and_bytes() {
+        // Model the original loop: [0,4) was already copied, [4,6)
+        // skipped, and allocation at 6 missed. The ranges and source bytes
+        // can change while FEED is unlocked for growth.
+        let first = outside(0, 12, &[(4, 6)]).into_iter().collect::<Vec<_>>();
+        assert_eq!(first, vec![(0, 4), (6, 12)]);
+        let mut bytes = [1u8; 12];
+        let mut queued = vec![(0, bytes[0..4].to_vec())];
+        let cursor = first[1].0;
+        bytes.fill(2);
+        // Re-evaluate only unprocessed bytes, skipping newly card-owned
+        // [6,8); never re-read the already queued prefix.
+        for (a, b) in outside(cursor, 12, &[(6, 8)]) {
+            queued.push((a, bytes[a..b].to_vec()));
+        }
+        assert_eq!(queued, vec![(0, vec![1; 4]), (8, vec![2; 4])]);
+    }
 
     #[test]
     fn card_reads_before_the_first_flip_are_conservative_except_for_empty_reads() {

@@ -32,6 +32,7 @@
 // allocation of a piece not yet held), and answers `E_OUTOFMEMORY` (`E_FAIL` for anything else),
 // or for those that answer nothing, the empty answer. (LarpCity PR #5691.)
 #include "D3D12MemAlloc.h"
+#include "placement_diag.h"
 
 #include <algorithm>
 #include <atomic>
@@ -130,6 +131,9 @@ struct Heaps {
     UINT64 block;
     // Each pool's heap size, by pool.
     UINT64 sizes[5];
+    TexturePolicy* policy = nullptr;
+    bool cross_pool = false;
+    UINT32 placement_mode = 0;
     // The bytes of pieces taken in each heap of the pools, by heap.
     // (LarpCity PR #5691.)
     std::mutex lock;
@@ -143,6 +147,30 @@ struct Heaps {
     UINT64 revision[5] = {};
     std::atomic<UINT64> sparse_scan{0};
 };
+
+extern "C" void larp_d3d12ma_set_placement(Heaps* heaps, UINT32 mode) {
+    heaps->placement_mode = mode <= 7 ? mode : 0;
+}
+
+extern "C" BOOL larp_d3d12ma_placement_gap(Heaps* heaps, UINT32 pool, UINT64 alignment, UINT64* gap) {
+    if (pool>=5 || !heaps->pools[pool] || !gap || !alignment || (alignment & (alignment-1))) return FALSE;
+    return heaps->pools[pool]->LarpGap(1,alignment,gap) ? TRUE : FALSE;
+}
+
+static D3D12MA::ALLOCATION_FLAGS placement_strategy(Heaps* heaps, bool target,
+    D3D12MA::ALLOCATION_FLAGS baseline) {
+    if (target) return baseline;
+    switch (heaps->placement_mode) {
+        case 1: return D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        case 2: return D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_TIME;
+        case 3: return D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_OFFSET;
+        case 4: return D3D12MA::ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED;
+        case 5: return D3D12MA::ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED2;
+        case 6: return D3D12MA::ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED4;
+        case 7: return D3D12MA::ALLOCATION_FLAG_STRATEGY_LARP_BOUNDED16;
+        default: return baseline;
+    }
+}
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
@@ -287,6 +315,113 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     return guarded([&] { return create(device, adapter, block, flags, heaps); });
 }
 
+// Before the shim is published. No policy state or extra budget queries in
+// the baseline configuration. The allocator's pools own no policy reference.
+extern "C" HRESULT larp_d3d12ma_configure_v33(Heaps* heaps, IDXGIAdapter* adapter, UINT32 flags, UINT64 configuredBudget) {
+    if (!flags || heaps->policy) return S_OK;
+    return guarded([&]() -> HRESULT {
+    // Vodka has five size-segregated pools. The opt-in 0/2 route
+    // uses existing free space only, with the alternate pool's actual size
+    // and reserve floor. Other size classes and RT/DS remain separate.
+    bool compatible=false;
+    // The source excludes split pools from its other routing experiments.
+    // Only the protected forward route is adapted to Vodka's split geometry.
+    const bool protectedForward = (flags & (8u|128u)) == (8u|128u) && !(flags & (16u|64u));
+    if (protectedForward && heaps->pools[0] && heaps->pools[2]) {
+        const auto ordinary=heaps->pools[0]->GetDesc(), small_pool_desc=heaps->pools[2]->GetDesc();
+        const auto& a=ordinary.HeapProperties;
+        const auto& b=small_pool_desc.HeapProperties;
+        compatible=ordinary.BlockSize==heaps->sizes[0] && small_pool_desc.BlockSize==heaps->sizes[2] &&
+            ordinary.HeapFlags==small_pool_desc.HeapFlags &&
+            ordinary.HeapFlags==(holds(false)|D3D12MA_RECOMMENDED_HEAP_FLAGS) &&
+            a.Type==D3D12_HEAP_TYPE_DEFAULT && b.Type==a.Type &&
+            a.CPUPageProperty==b.CPUPageProperty && a.MemoryPoolPreference==b.MemoryPoolPreference &&
+            a.CreationNodeMask==b.CreationNodeMask && a.VisibleNodeMask==b.VisibleNodeMask &&
+            ordinary.Flags==small_pool_desc.Flags && ordinary.MinAllocationAlignment==small_pool_desc.MinAllocationAlignment &&
+            ordinary.pProtectedSession==small_pool_desc.pProtectedSession && ordinary.ResidencyPriority==small_pool_desc.ResidencyPriority;
+    }
+    heaps->cross_pool = compatible;
+    // Reserve by itself, or a routing request rejected by compatibility
+    // checks, must not activate V33 native policy hooks. Preserve all
+    // other bits (including the independent placement experiment).
+    if (!(flags & ~(8u|16u|64u|128u)) && !heaps->cross_pool) return S_OK;
+    auto* p = new (std::nothrow) TexturePolicy();
+    if (!p) {
+        heaps->cross_pool = false;
+        return E_OUTOFMEMORY;
+    }
+    p->diag = (flags & 1) != 0;
+    p->retain = (flags & 2) != 0;
+    p->coordinate = (flags & 4) != 0;
+    p->configured_budget = configuredBudget;
+#if D3D12MA_DXGI_1_4
+    if (adapter && (p->diag || p->retain))
+        adapter->QueryInterface(IID_PPV_ARGS(&p->adapter));
+#else
+    (void)adapter;
+#endif
+    heaps->policy = p;
+    for (UINT i=0;i<5;++i)
+        if (heaps->pools[i]) heaps->pools[i]->LarpConfigure(p,i);
+    return S_OK;
+    });
+}
+
+// Return a valid-pool mask; busy pools are skipped without waiting.
+extern "C" UINT32 larp_d3d12ma_maintain_v33(Heaps* heaps, TexturePoolStats* stats, BOOL forceTrim, UINT64* protectedBytes) {
+    if (!heaps->policy) return 0;
+    auto* p=heaps->policy;
+    if (p->diag || p->retain) p->refresh_budget();
+    UINT32 mask=0;
+    for (UINT i=0;i<5;++i)
+        if (heaps->pools[i] && heaps->pools[i]->LarpMaintain(&stats[i],forceTrim!=FALSE))
+            mask|=1u<<i;
+    stats[5].growth[5]=p->dedicated_count.load(std::memory_order_relaxed);
+    stats[5].growth_us=p->dedicated_us.load(std::memory_order_relaxed);
+    stats[5].growth_bytes=p->dedicated_bytes.load(std::memory_order_relaxed);
+    stats[5].failed=p->dedicated_failed.load(std::memory_order_relaxed);
+    *protectedBytes=p->protected_bytes.load(std::memory_order_relaxed);
+    return mask | (1u<<5);
+}
+
+// Test-only consumer. The benchmark is serial and has no maintenance thread,
+// so the independently locked pools form a coherent sample between calls.
+// NextBlockId is already incremented by CreateBlock, even on failure. In this
+// pooled-only workload it counts native heap creation attempts without
+// turning on the timing/diagnostic instrumentation in the control arm.
+extern "C" void larp_d3d12ma_benchmark_snapshot(Heaps* heaps, UINT64 out[4]) {
+    out[0]=out[1]=out[2]=out[3]=0;
+    for (auto* pool : heaps->pools) {
+        if (!pool) continue;
+        UINT64 sample[3]={};
+        pool->LarpBenchmarkSnapshot(sample);
+        for (unsigned i=0;i<3;++i) out[i]+=sample[i];
+    }
+    if (heaps->policy) out[3]=heaps->policy->protected_bytes.load(std::memory_order_relaxed);
+}
+
+// Cumulative, independently sampled counters; no native pool/driver lock.
+extern "C" BOOL larp_d3d12ma_cross_pool_stats(Heaps* heaps, UINT64 out[12]) {
+    if (!heaps->cross_pool) return FALSE;
+    for (UINT i=0;i<2;++i) {
+        auto* p=heaps->policy;
+        out[6*i]=p->cross_attempts[i].load(std::memory_order_relaxed);
+        out[6*i+1]=p->cross_hits[i].load(std::memory_order_relaxed);
+        out[6*i+2]=p->cross_busy[i].load(std::memory_order_relaxed);
+        out[6*i+3]=p->cross_no_fit[i].load(std::memory_order_relaxed);
+        out[6*i+4]=p->cross_failed[i].load(std::memory_order_relaxed);
+        out[6*i+5]=p->cross_reserve_denied[i].load(std::memory_order_relaxed);
+    }
+    return TRUE;
+}
+
+// Tests call only while all allocation workers are at a barrier or idle.
+extern "C" void larp_d3d12ma_benchmark_layout(Heaps* heaps, UINT64 out[27]) {
+    for (UINT i=0;i<27;++i) out[i]=0;
+    for (UINT pool=0;pool<3;++pool)
+        if (heaps->pools[pool]) heaps->pools[pool]->LarpBenchmarkLayout(out+9*pool);
+}
+
 // The most a texture takes at the default alignment for the small alignment to be asked for it.
 // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
@@ -294,6 +429,7 @@ static const UINT64 SMALL_MOST = 128 << 10;
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
 static D3D12_RESOURCE_ALLOCATION_INFO ask_device(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    placement_diag::Measure timing(&PlacementDiag::info_us, &PlacementDiag::info_calls);
 #if defined(_MSC_VER) || !defined(_WIN32)
     return device->GetResourceAllocationInfo(0, 1, desc);
 #else
@@ -329,6 +465,43 @@ extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D
     return key_of(a) == key_of(b) ? 1 : 0;
 }
 
+static HRESULT allocate_memory(Heaps* heaps, const D3D12MA::ALLOCATION_DESC* desc,
+                               const D3D12_RESOURCE_ALLOCATION_INFO* info, D3D12MA::Allocation** piece) {
+    placement_diag::Measure timing(&PlacementDiag::allocate_us, &PlacementDiag::allocate_calls);
+    const HRESULT hr=heaps->allocator->AllocateMemory(desc, info, piece);
+    timing.finish();
+    // Diagnostic-only, after the selected pool lock was released. Other
+    // pools are sampled independently; never claim their state was the same
+    // at the original miss, or that size-segregation policy allows reuse.
+    auto* d=placement_diag::current;
+    if (heaps->policy && heaps->policy->diag && d) {
+        for (UINT j=0;j<d->growth_count;++j) {
+            auto& o=d->growth[j];
+            if (o.request_bytes!=info->SizeInBytes || o.other_sampled_mask || o.pool>=5) continue;
+            for (UINT i=0;i<5;++i) {
+                if (!heaps->pools[i] || i==o.pool) continue;
+                UINT64 gap=0;
+                if (!heaps->pools[i]->LarpGap(info->SizeInBytes,info->Alignment,&gap)) continue;
+                o.other_sampled_mask|=1ull<<i;
+                if (gap>=info->SizeInBytes) {
+                    if (UINT64(heaps->pools[i]->GetDesc().HeapFlags)==o.heap_flags)
+                        o.other_same_flags_fit_mask|=1ull<<i;
+                    else
+                        o.other_incompatible_fit_mask|=1ull<<i;
+                }
+            }
+        }
+    }
+    return hr;
+}
+
+static HRESULT create_placed(ID3D12Device* device, ID3D12Heap* heap, UINT64 offset,
+                             const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                             ID3D12Resource** texture) {
+    placement_diag::Measure timing(&PlacementDiag::placed_us, &PlacementDiag::placed_calls, true);
+    return device->CreatePlacedResource(heap, offset, desc, state, nullptr, IID_PPV_ARGS(texture));
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
@@ -357,15 +530,30 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
                        D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
     (void)heaps;
     *texture = nullptr;
-    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
-                                              IID_PPV_ARGS(texture));
+    HRESULT hr = create_placed(device, piece->heap, piece->allocation->GetOffset(), desc, state, texture);
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
+    // On failure destroy the unsubmitted resource while the piece still pins its heap.
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
         *texture = nullptr;
     }
+    piece->Release();
+    return hr;
+}
+
+static HRESULT finish_placement(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+        D3D12_RESOURCE_STATES state, D3D12MA::Allocation* allocation, int pool,
+        ID3D12Resource** texture, UINT32* out_pool) {
+    // Record the actual pool in Vodka's Piece, including alternate-pool hits.
+    if (heaps->cross_pool && pool >= 0 &&
+        allocation->LarpPoolIndex(heaps->policy) != static_cast<UINT>(pool)) {
+        allocation->Release();
+        return E_ABORT;
+    }
+    Piece* piece = piece_for(heaps, allocation, pool);
+    if (!piece) return E_OUTOFMEMORY;
+    HRESULT hr = made_at(heaps, device, piece, desc, state, texture);
+    if (SUCCEEDED(hr) && out_pool && pool >= 0) *out_pool = static_cast<UINT>(pool);
     return hr;
 }
 
@@ -374,9 +562,10 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, UINT32* out_pool) {
     *texture = nullptr;
     *how = 0;
+    if (out_pool) *out_pool = 0xFF;
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
@@ -388,25 +577,78 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
+        hr = allocate_memory(heaps, &own, info, &allocation);
         *how = 2;
     } else {
         pool = pool_for(target, on_small, info->SizeInBytes);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
+        const auto strategy = placement_strategy(heaps,target,D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY);
+        const bool cross=heaps->cross_pool && !target && pool==0 &&
+            info->SizeInBytes<=heaps->sizes[2] &&
+            desc->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER && desc->SampleDesc.Count==1 &&
+            (info->Alignment==D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT ||
+             info->Alignment==D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        if (cross) {
+            // First exhaust the selected pool without creating a block.
+            // NEVER_ALLOCATE also disables dedicated allocation in
+            // CalcAllocationParams. No lock is held across these calls.
+            in.Flags=strategy|D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            hr=allocate_memory(heaps,&in,info,&allocation);
+            if (hr==E_OUTOFMEMORY) {
+                const int alternate=2;
+                const UINT direction=0;
+                auto* policy=heaps->policy;
+                policy->cross_attempts[direction].fetch_add(1,std::memory_order_relaxed);
+                D3D12MA::ALLOCATION_DESC other=in;
+                other.CustomPool=heaps->pools[alternate];
+                other.Flags|=D3D12MA::ALLOCATION_FLAG_LARP_TRY_EXISTING |
+                    D3D12MA::ALLOCATION_FLAG_LARP_SMALL_RESERVE;
+                D3D12MA::Allocation* other_piece=nullptr;
+                const HRESULT tried=allocate_memory(heaps,&other,info,&other_piece);
+                if (SUCCEEDED(tried)) {
+                    // A driver refusal or failure to attach PIECE must
+                    // not turn a speculative alternative into a failure
+                    // of the ordinary placement path.
+                    const HRESULT placed=finish_placement(heaps,device,desc,state,other_piece,
+                        alternate,texture,out_pool);
+                    if (SUCCEEDED(placed)) {
+                        policy->cross_hits[direction].fetch_add(1,std::memory_order_relaxed);
+                        *how=8; // actual compatible alternate-pool hit
+                        return placed;
+                    }
+                    policy->cross_failed[direction].fetch_add(1,std::memory_order_relaxed);
+                } else if (tried==E_PENDING) {
+                    policy->cross_busy[direction].fetch_add(1,std::memory_order_relaxed);
+                } else if (tried==E_OUTOFMEMORY) {
+                    policy->cross_no_fit[direction].fetch_add(1,std::memory_order_relaxed);
+                } else if (tried==E_ACCESSDENIED) {
+                    // This is a pre-fit floor check, not proof the request
+                    // would otherwise have fit an aligned gap.
+                    policy->cross_reserve_denied[direction].fetch_add(1,std::memory_order_relaxed);
+                } else {
+                    policy->cross_failed[direction].fetch_add(1,std::memory_order_relaxed);
+                }
+            }
+            if (FAILED(hr)) {
+                // Original mandatory growth path and budget accounting.
+                // Never grow the alternate; retry only the primary.
+                in.Flags=strategy;
+                hr=allocate_memory(heaps,&in,info,&allocation);
+                *how=grow ? 0 : 1;
+            }
+        } else {
+            in.Flags = strategy | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+            hr = allocate_memory(heaps, &in, info, &allocation);
+            if (FAILED(hr) && !grow) {
+                in.Flags = strategy;
+                hr = allocate_memory(heaps, &in, info, &allocation);
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;
-    Piece* piece = piece_for(heaps, allocation, pool);
-    if (!piece) return E_OUTOFMEMORY;
-    return made_at(heaps, device, piece, desc, state, texture);
+    return finish_placement(heaps,device,desc,state,allocation,pool,texture,out_pool);
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
@@ -417,14 +659,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                              UINT64* bytes, UINT32* how, UINT64* saved) {
+                              UINT64* bytes, UINT32* how, UINT64* saved, UINT32* out_pool) {
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, out_pool))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -432,17 +674,25 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, out_pool);
+}
+
+extern "C" HRESULT larp_d3d12ma_texture_v341(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                           UINT64* bytes, UINT32* how, UINT64* saved, UINT32* out_pool, PlacementDiag* diag) {
+    placement_diag::Request request(diag, heaps->policy);
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    *bytes = 0;
+    if (out_pool) *out_pool = 0xFF;
+    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved, out_pool); });
 }
 
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved) {
-    *texture = nullptr;
-    *how = 0;
-    *saved = 0;
-    *bytes = 0;
-    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
+    return larp_d3d12ma_texture_v341(heaps,device,asked,state,grow,texture,bytes,how,saved,nullptr,nullptr);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -583,11 +833,13 @@ static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
 // place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
-                       ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
+                       ID3D12Resource** texture, UINT64* bytes, UINT32* out_pool, UINT64* requested,
+                       Refusal& refusal) {
     Piece* from = piece_of(old);
     if (!from) return E_FAIL;
     const int pool = from->pool;
     ID3D12Heap* const old_heap = from->heap;
+    if (requested) *requested = from->size;
     from->Release();
     if (pool < 0 || pool == 1) return E_FAIL;
 #if defined(_MSC_VER) || !defined(_WIN32)
@@ -600,9 +852,9 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
-    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    in.Flags = placement_strategy(heaps,false,D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY) | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    HRESULT hr = allocate_memory(heaps, &in, &info, &allocation);
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
         return hr;
@@ -629,23 +881,27 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
         return E_FAIL;
     }
     *bytes = allocation->GetSize();
-    Piece* piece = piece_for(heaps, allocation, pool);
-    if (!piece) {
-        *bytes = 0;
-        return E_OUTOFMEMORY;
-    }
-    return made_at(heaps, device, piece, &desc, state, texture);
+    return finish_placement(heaps, device, &desc, state, allocation, pool, texture, out_pool);
+}
+
+extern "C" HRESULT larp_d3d12ma_relocate_v341(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes,
+                                         UINT32* out_pool, UINT64* requested, PlacementDiag* diag) {
+    placement_diag::Request request(diag, heaps->policy);
+    *texture = nullptr;
+    *bytes = 0;
+    if (out_pool) *out_pool = 0xFF;
+    if (requested) *requested = 0;
+    Refusal refusal = Refusal::Other;
+    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, out_pool, requested, refusal); });
+    last_refusal = refusal;
+    if (FAILED(hr)) *bytes = 0;
+    return hr;
 }
 
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
                                          D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
-    *texture = nullptr;
-    *bytes = 0;
-    Refusal refusal = Refusal::Other;
-    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, refusal); });
-    last_refusal = refusal;
-    if (FAILED(hr)) *bytes = 0;
-    return hr;
+    return larp_d3d12ma_relocate_v341(heaps,device,old,state,texture,bytes,nullptr,nullptr,nullptr);
 }
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
@@ -664,4 +920,13 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, 
         (*pools)[1] = s.AllocationBytes;
         ++pools;
     }
+}
+
+// Test-only cleanup, after all resources have been released.
+extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+    if (!heaps) return;
+    for (auto* pool : heaps->pools) if (pool) pool->Release();
+    if (heaps->allocator) heaps->allocator->Release();
+    delete heaps->policy;
+    delete heaps;
 }

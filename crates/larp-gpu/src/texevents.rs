@@ -93,8 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, Acquire, AcqRel}};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1861,6 +1862,1105 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    trace_id: u64,
+    trace_source: u64,
+    origin_demand: u64,
+    // Only the never-written standby interval is timed here. Actual GPU
+    // ownership remains tied to the live resource and its existing users.
+    ready_ms: Option<u64>,
+}
+
+impl Arena {
+    fn new(buffer: ID3D12Resource, data: *mut u8, source: trace::Source) -> Self {
+        Self { buffer, data, used: 0, trace_id: trace::id(), trace_source: source as u64,
+            origin_demand: trace::current_id(), ready_ms: None }
+    }
+
+    fn trace_install(&self, standby: bool) {
+        if self.trace_id != 0 {
+            trace::event(trace::Event::ArenaInstall,self.trace_id,ARENA,self.trace_source,u64::from(standby),self.origin_demand);
+        }
+    }
+
+    fn trace_remove(&self) {
+        if self.trace_id != 0 {
+            trace::event(trace::Event::ArenaRemove,self.trace_id,self.trace_source,0,0,0);
+        }
+    }
+}
+
+// SAFETY: the live, mapped D3D12 resource owns the mapping. Moving an arena
+// between threads does not access its bytes; only a caller holding a cut
+// writes its disjoint range, and QUEUE serializes cuts.
+unsafe impl Send for Arena {}
+
+const AHEAD_REFILL_AT: u64 = ARENA / 2;
+const AHEAD_MIN_RAM: u64 = 2 << 30;
+const AHEAD_RETRY: Duration = Duration::from_secs(5);
+const AHEAD_NOFIT_RETRY: Duration = Duration::from_millis(100);
+const AHEAD_CHECK: Duration = Duration::from_secs(1);
+
+// One slot, including work in flight. No arena that has ever been cut is
+// returned here, even if its GPU submission has finished.
+enum AheadSlot<T> {
+    Idle,
+    Requested,
+    Creating,
+    Ready(T),
+}
+
+struct Ahead<T> {
+    slot: AheadSlot<T>,
+    retry_at: Option<Instant>,
+}
+
+impl<T> Ahead<T> {
+    const fn new() -> Self {
+        Self { slot: AheadSlot::Idle, retry_at: None }
+    }
+
+    fn request(&mut self, now: Instant) -> bool {
+        if !matches!(self.slot, AheadSlot::Idle) || self.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.slot = AheadSlot::Requested;
+        true
+    }
+
+    fn begin(&mut self) -> bool {
+        if !matches!(self.slot, AheadSlot::Requested) {
+            return false;
+        }
+        self.slot = AheadSlot::Creating;
+        true
+    }
+
+    fn complete(&mut self, made: Option<T>, now: Instant) {
+        self.complete_with_retry(made, now, AHEAD_RETRY);
+    }
+
+    fn complete_with_retry(&mut self, made: Option<T>, now: Instant, retry: Duration) {
+        debug_assert!(matches!(self.slot, AheadSlot::Creating));
+        if let Some(made) = made {
+            self.slot = AheadSlot::Ready(made);
+            self.retry_at = None;
+        } else {
+            self.slot = AheadSlot::Idle;
+            self.retry_at = Some(now + retry);
+        }
+    }
+
+    fn take(&mut self) -> Option<T> {
+        if !matches!(self.slot, AheadSlot::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.slot, AheadSlot::Idle) {
+            AheadSlot::Ready(arena) => Some(arena),
+            _ => unreachable!(),
+        }
+    }
+
+    fn discard(&mut self, now: Instant) -> Option<T> {
+        let spare = self.take()?;
+        self.retry_at = Some(now + AHEAD_RETRY);
+        Some(spare)
+    }
+}
+
+static AHEAD: Mutex<Ahead<Arena>> = Mutex::new(Ahead::new());
+use crate::heaps::{trace, reserve_v30};
+// Advisory only: never replace the authoritative slot state, retry deadline
+// or try_lock. Updated with AHEAD held, not on the hot producer fast path.
+static AHEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static V30_AHEAD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// Forecast-requested, redundant lock attempts avoided, proactive prepares,
+// proactive success, proactive failure/defer, ready reused, ready dropped,
+// completed standby byte-ms (never counts live time twice).
+
+// One atomic snapshot: remaining active MiB (rounded down), Ready bit,
+// Ready generation, and process-relative millisecond stamp. The two writers
+// already serialize their own fields under QUEUE/AHEAD. CAS preserves the
+// other field; readers never acquire either lock. A transfer clears Ready
+// before publishing active credit, so it can undercredit but not double count.
+const CREDIT_MIB: u64 = 1 << 20;
+const CREDIT_ACTIVE: u64 = 63;
+const CREDIT_READY: u64 = 1 << 6;
+const CREDIT_GEN_SHIFT: u32 = 7;
+const CREDIT_GEN_MAX: u64 = (1 << 25) - 1;
+const CREDIT_GEN_MASK: u64 = CREDIT_GEN_MAX << CREDIT_GEN_SHIFT;
+const CREDIT_MAX_AGE_MS: u64 = 128;
+const PREDICTION_EPOCH_MS: u64 = 32;
+const PREDICTION_MAX_CALLS: u8 = 3;
+const PREDICTION_RETRY_BACKOFF_MS: u64 = 128;
+
+struct PredictionMailbox {
+    credit: AtomicU64,
+    // One monotonically coalesced generation/epoch; never a queue of work.
+    offered: AtomicU64,
+    closed: AtomicU64,
+}
+
+impl PredictionMailbox {
+    const fn new() -> Self {
+        Self { credit: AtomicU64::new(0), offered: AtomicU64::new(0), closed: AtomicU64::new(0) }
+    }
+
+    fn stamp(word: u64, now: u64) -> u64 {
+        let Some(stamp) = now.checked_add(1).filter(|n| *n <= u64::from(u32::MAX)) else {
+            return word & u64::from(u32::MAX);
+        };
+        (word & u64::from(u32::MAX)) | ((word >> 32).max(stamp) << 32)
+    }
+
+    fn set_active(&self, remaining: u64, now: u64) {
+        let mib = remaining.min(ARENA) / CREDIT_MIB;
+        let _ = self.credit.fetch_update(AcqRel, Acquire, |word| {
+            // Avoid an atomic write for every sub-MiB cut. Only refresh
+            // an unchanged rounded credit once per freshness interval.
+            let stamp = word >> 32;
+            if word & CREDIT_ACTIVE == mib && stamp != 0
+                && now.saturating_sub(stamp - 1) < PREDICTION_EPOCH_MS {
+                return None;
+            }
+            Some(Self::stamp((word & !CREDIT_ACTIVE) | mib, now))
+        });
+    }
+
+    fn set_ready(&self, ready: bool, now: u64) {
+        let _ = self.credit.fetch_update(AcqRel, Acquire, |word| {
+            if (word & CREDIT_READY != 0) == ready { return None; }
+            let next = if ready {
+                let generation = ((word & CREDIT_GEN_MASK) >> CREDIT_GEN_SHIFT).saturating_add(1).min(CREDIT_GEN_MAX);
+                (word & !CREDIT_GEN_MASK) | (generation << CREDIT_GEN_SHIFT) | CREDIT_READY
+            } else {
+                word & !CREDIT_READY
+            };
+            Some(Self::stamp(next, now))
+        });
+    }
+
+    fn usable_credit(&self, now: u64) -> u64 {
+        let word = self.credit.load(Acquire);
+        let stamp = word >> 32;
+        if stamp == 0 || !now.checked_sub(stamp - 1).is_some_and(|age| age <= CREDIT_MAX_AGE_MS) {
+            return 0;
+        }
+        (word & CREDIT_ACTIVE) * CREDIT_MIB + if word & CREDIT_READY != 0 { ARENA } else { 0 }
+    }
+
+    fn ready_generation(&self) -> Option<u64> {
+        let word = self.credit.load(Acquire);
+        let generation = (word & CREDIT_GEN_MASK) >> CREDIT_GEN_SHIFT;
+        // Fail closed on exhaustion rather than wrap into an old request.
+        (word & CREDIT_READY != 0 && generation != 0 && generation < CREDIT_GEN_MAX).then_some(generation)
+    }
+
+    fn offer(&self, now: u64) -> bool {
+        let Some(generation) = self.ready_generation() else { return false; };
+        if self.closed.load(Acquire) >= generation { return false; }
+        let Ok(epoch) = u32::try_from(now / PREDICTION_EPOCH_MS + 1) else { return false; };
+        let key = (generation << 32) | u64::from(epoch);
+        // A producer racing an arena transfer cannot overwrite a newer
+        // generation, and multiple producers in one epoch coalesce.
+        self.offered.load(Acquire) < key && self.offered.fetch_max(key, AcqRel) < key
+    }
+
+    fn close(&self, generation: u64) {
+        self.closed.fetch_max(generation, AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct PredictionCursor {
+    seen: u64,
+    generation: u64,
+    calls: u8,
+    last_call_ms: Option<u64>,
+}
+
+impl PredictionCursor {
+    fn has_pending(&self, mailbox: &PredictionMailbox) -> bool {
+        mailbox.offered.load(Acquire) > self.seen
+    }
+
+    fn claim(&mut self, mailbox: &PredictionMailbox, now: u64) -> Option<u64> {
+        let key = mailbox.offered.load(Acquire);
+        if key <= self.seen { return None; }
+        self.seen = key;
+        let generation = key >> 32;
+        let epoch = u64::from(key as u32);
+        let current_epoch = now / PREDICTION_EPOCH_MS + 1;
+        if mailbox.ready_generation() != Some(generation)
+            || mailbox.closed.load(Acquire) >= generation
+            || epoch > current_epoch || current_epoch - epoch > 1 {
+            return None;
+        }
+        if self.generation != generation {
+            self.generation = generation;
+            self.calls = 0;
+            self.last_call_ms = None;
+        }
+        if let Some(last) = self.last_call_ms {
+            let elapsed = now.saturating_sub(last);
+            if self.calls >= PREDICTION_MAX_CALLS {
+                if elapsed < PREDICTION_RETRY_BACKOFF_MS { return None; }
+                // A renewed demand epoch after backoff may try again. A
+                // genuine driver attempt closes the generation separately.
+                self.calls = 0;
+            } else if elapsed < PREDICTION_EPOCH_MS {
+                return None;
+            }
+        }
+        Some(generation)
+    }
+
+    fn begin_call(&mut self, now: u64) {
+        self.calls += 1;
+        self.last_call_ms = Some(now);
+    }
+
+    fn complete_call(&self, mailbox: &PredictionMailbox, driver_started: bool) {
+        if driver_started {
+            mailbox.close(self.generation);
+        }
+    }
+}
+
+static V341_PREDICTION: PredictionMailbox = PredictionMailbox::new();
+static V341_PREDICTION_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+static V341_WORK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Advisory only: never authorizes reuse of a live GPU resource or allocation.
+/// Called from heap growth without taking QUEUE or AHEAD.
+pub(crate) fn v341_backing_credit() -> u64 {
+    V341_PREDICTION.usable_credit(crate::heaps::reserve_now_ms())
+}
+
+fn v341_set_ready(ready: bool) {
+    if crate::perf_flags::heap_v341_prediction_enabled() {
+        V341_PREDICTION.set_ready(ready, crate::heaps::reserve_now_ms());
+    }
+}
+
+fn update_ahead_hint(slot: &Ahead<Arena>) {
+    if crate::perf_flags::heap_v30_standby() {
+        AHEAD_ACTIVE.store(!matches!(slot.slot,AheadSlot::Idle), Relaxed);
+    }
+    v341_set_ready(matches!(slot.slot, AheadSlot::Ready(_)));
+}
+
+fn standby_tracking() -> bool {
+    crate::perf_flags::heap_v30_diag() || crate::perf_flags::heap_v30_standby()
+}
+
+fn standby_ready(arena: &mut Arena) {
+    arena.trace_install(true);
+    if standby_tracking() { arena.ready_ms = Some(crate::heaps::reserve_now_ms()); }
+}
+
+fn standby_end(arena: &mut Arena, used: bool) {
+    if let Some(born) = arena.ready_ms.take() {
+        let age = crate::heaps::reserve_now_ms().saturating_sub(born);
+        V30_AHEAD[if used {5} else {6}].fetch_add(1,Relaxed);
+        V30_AHEAD[7].fetch_add(ARENA.saturating_mul(age),Relaxed);
+    }
+}
+
+fn v30_refill(q: &Queue, legacy: bool) -> bool {
+    if !crate::perf_flags::heap_v30_standby() && !crate::perf_flags::heap_v30_predict() { return legacy; }
+    let remaining = q.arena.as_ref().map_or(0, |a| ARENA.saturating_sub(a.used));
+    let forecast = reserve_v30::forecast(crate::heaps::reserve_now_ms(),remaining) == Some(true);
+    if forecast {
+        crate::heaps::note_predicted_demand();
+        if !legacy && crate::perf_flags::heap_v30_standby() {
+            V30_AHEAD[0].fetch_add(1,Relaxed);
+        }
+    }
+    legacy || (forecast && crate::perf_flags::heap_v30_standby())
+}
+
+// The V3.4 reference retains its single post-Ready forecast check.
+fn v30_prepare_after_ready() {
+    if !crate::perf_flags::heap_v30_predict() || !crate::perf_flags::heap_v28_precreate() { return; }
+    if reserve_v30::forecast(crate::heaps::reserve_now_ms(), ARENA) != Some(true) { return; }
+    if !ahead_ram_ok() { return; }
+    if !AHEAD.try_lock().is_ok_and(|s| matches!(s.slot,AheadSlot::Ready(_))) { return; }
+    crate::heaps::note_predicted_demand();
+    let Some(host) = crate::host::host() else { return; };
+    V30_AHEAD[2].fetch_add(1,Relaxed);
+    let result = host.prepare_upload_heap_ahead(ARENA);
+    V30_AHEAD[if result.is_ok() {3} else {4}].fetch_add(1,Relaxed);
+}
+
+// The two modes consume exactly the same mailbox/cursor. Separate mode does
+// not move the existing-only standby or authoritative NoFit recovery work.
+fn prediction_worker_target<T>(worker: &OnceLock<Option<T>>) -> Option<&T> {
+    worker.get().and_then(Option::as_ref)
+}
+
+fn v341_separate_worker() -> Option<&'static std::thread::Thread> {
+    prediction_worker_target(&V341_PREDICTION_THREAD)
+}
+
+fn v341_wake_prediction() {
+    if let Some(worker) = v341_separate_worker() {
+        worker.unpark();
+    } else if let Some(Some(worker)) = AHEAD_THREAD.get() {
+        worker.unpark();
+    }
+}
+
+fn v341_prediction_worker() {
+    while V341_PREDICTION_THREAD.get().is_none() {
+        std::thread::park();
+    }
+    crate::host::frame_thread();
+    let mut cursor = PredictionCursor::default();
+    loop {
+        v341_run_prediction(&mut cursor);
+        // Driver/lock activity can consume a park token; the mailbox is
+        // authoritative. Recheck immediately before the final park.
+        if cursor.has_pending(&V341_PREDICTION) { continue; }
+        // unpark retains a request arriving between this check and park.
+        std::thread::park();
+    }
+}
+
+fn v341_schedule_ready() {
+    if crate::perf_flags::heap_v341_worker() {
+        // Only the standby worker initializes the optional worker, after
+        // releasing AHEAD. Spawn failure preserves shared-worker service.
+        V341_PREDICTION_THREAD.get_or_init(|| {
+            match std::thread::Builder::new().name("larp-upload-prediction".into()).spawn(v341_prediction_worker) {
+                Ok(thread) => Some(thread.thread().clone()),
+                Err(e) => {
+                    tracing::warn!("texture prediction worker unavailable; using standby worker: {e}");
+                    V341_WORK[4].fetch_add(1, Relaxed);
+                    None
+                }
+            }
+        });
+    }
+    if V341_PREDICTION.offer(crate::heaps::reserve_now_ms()) { V341_WORK[0].fetch_add(1, Relaxed); }
+    // A producer can have offered the same epoch before worker startup.
+    // Wake after initialization even when that offer was already coalesced.
+    v341_wake_prediction();
+}
+
+// Called only after the producer has released QUEUE and AHEAD. A fresh
+// successful demand epoch may retry a deferral; no periodic prediction poll.
+fn v341_demand_wake() {
+    if !crate::perf_flags::heap_v341_reeval() { return; }
+    if V341_PREDICTION.offer(crate::heaps::reserve_now_ms()) {
+        V341_WORK[0].fetch_add(1, Relaxed);
+        v341_wake_prediction();
+    }
+}
+
+fn v341_run_prediction(cursor: &mut PredictionCursor) {
+    let now = crate::heaps::reserve_now_ms();
+    let Some(generation) = cursor.claim(&V341_PREDICTION, now) else { return; };
+    V341_WORK[1].fetch_add(1, Relaxed);
+    let Some(forecast) = reserve_v30::backing_forecast(now) else { return; };
+    let demand = forecast.saturating_sub(v341_backing_credit());
+    if demand == 0 || !ahead_ram_ok() { return; }
+    // No AHEAD/QUEUE lock is held, and the heap allocator refreshes credit
+    // and demand under its existing joined growth/publication protocol.
+    if V341_PREDICTION.ready_generation() != Some(generation) { return; }
+    let Some(host) = crate::host::host() else { return; };
+    cursor.begin_call(now);
+    crate::heaps::note_predicted_demand();
+    V30_AHEAD[2].fetch_add(1, Relaxed);
+    V341_WORK[2].fetch_add(1, Relaxed);
+    let outcome = host.prepare_upload_heap_predicted(ARENA, demand);
+    cursor.complete_call(&V341_PREDICTION, outcome.driver_started);
+    if outcome.driver_started { V341_WORK[3].fetch_add(1, Relaxed); }
+    V30_AHEAD[if outcome.result.is_ok() {3} else {4}].fetch_add(1,Relaxed);
+}
+static AHEAD_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+// Cumulative: standby hits, inline misses, created, failed, pressure drops.
+static AHEAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// V2.8: only confirmed NoFit may recover on the next demand after a
+// short cooldown. Keep this hint separate from the authoritative slot so
+// ordinary cuts never need its lock while recovery is not pending.
+static AHEAD_RECOVERING: AtomicBool = AtomicBool::new(false);
+// NoFit failures, hard failures, recovery requests, inline allocations
+// avoided by the second QUEUE/standby check.
+static AHEAD_V28_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// Optional precreation: attempts, prepared, NoFit, hard failures, arenas recovered.
+static AHEAD_PRECREATE_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadFailure {
+    NoFit,
+    Hard,
+}
+
+fn ahead_retry(failure: AheadFailure) -> Duration {
+    match failure {
+        AheadFailure::NoFit => AHEAD_NOFIT_RETRY,
+        AheadFailure::Hard => AHEAD_RETRY,
+    }
+}
+
+fn ahead_ram_ok() -> bool {
+    crate::host::available_physical_ram().is_some_and(|bytes| bytes >= AHEAD_MIN_RAM)
+}
+
+fn ahead_worker() {
+    // The starter publishes AHEAD_THREAD before waking us, so a hit/refill
+    // cannot race the OnceLock initialization and wait for the starter.
+    while AHEAD_THREAD.get().is_none() {
+        std::thread::park();
+    }
+    crate::host::frame_thread();
+    let prediction_enabled = crate::perf_flags::heap_v341_prediction_enabled();
+    let mut prediction = PredictionCursor::default();
+    loop {
+        let (create, ready) = {
+            let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            (slot.begin(), matches!(slot.slot, AheadSlot::Ready(_)))
+        };
+        if create {
+            arena_diag::request(arena_diag::Kind::Ahead, ARENA);
+            let mut trace_scope = trace::Scope::new(trace::Source::TexAhead,ARENA);
+            if crate::perf_flags::heap_v28() {
+                let result = make_ahead_v28();
+                let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(mut arena) => {
+                        standby_ready(&mut arena);
+                        arena_diag::ahead_ready();
+                        AHEAD_COUNTS[2].fetch_add(1, Relaxed);
+                        AHEAD_RECOVERING.store(false, Relaxed);
+                        slot.complete(Some(arena), Instant::now());
+                        trace_scope.success();
+                    }
+                    Err(failure) => {
+                        AHEAD_COUNTS[3].fetch_add(1, Relaxed);
+                        let no_fit = failure == AheadFailure::NoFit;
+                        AHEAD_V28_COUNTS[if no_fit { 0 } else { 1 }].fetch_add(1, Relaxed);
+                        AHEAD_RECOVERING.store(no_fit, Relaxed);
+                        slot.complete_with_retry(None, Instant::now(), ahead_retry(failure));
+                    }
+                }
+                update_ahead_hint(&slot);
+                let ready = matches!(slot.slot,AheadSlot::Ready(_));
+                drop(slot);
+                if ready {
+                    if prediction_enabled { v341_schedule_ready(); }
+                    else { v30_prepare_after_ready(); }
+                }
+            } else {
+                // Optional work fails closed on unknown/low available RAM.
+                // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
+                let made = if ahead_ram_ok() {
+
+                    let attempt = arena_diag::begin(arena_diag::Kind::Ahead, ARENA);
+                    let made = crate::host::host().and_then(|host| {
+                        let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
+                        crate::host::name(&buffer, || "texture events' standby upload memory".into());
+                        Some(Arena::new(buffer,data,trace::Source::TexAhead))
+                    });
+                    attempt.finish(made.is_some());
+                    made
+                } else {
+                    None
+                };
+                // RAM can change during the driver call. Drop outside both locks.
+                let mut made = if made.is_some() && !ahead_ram_ok() {
+                    arena_diag::ahead_pressure_drop();
+                    None
+                } else { made };
+                AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
+                let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(arena) = &mut made { arena_diag::ahead_ready(); standby_ready(arena); trace_scope.success(); }
+                slot.complete(made, Instant::now());
+                update_ahead_hint(&slot);
+            }
+        } else if ready && !ahead_ram_ok() {
+            let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            v341_set_ready(false);
+            let mut spare = slot.discard(Instant::now());
+            if let Some(arena) = &mut spare { standby_end(arena,false); arena.trace_remove(); }
+            update_ahead_hint(&slot);
+            drop(slot);
+            if spare.is_some() {
+                arena_diag::ahead_pressure_drop();
+                AHEAD_COUNTS[4].fetch_add(1, Relaxed);
+            }
+            drop(spare);
+        }
+        if prediction_enabled && v341_separate_worker().is_none() {
+            v341_run_prediction(&mut prediction);
+        }
+        // A ready spare is checked even when the game stops streaming.
+        // Otherwise the worker sleeps until requested; unpark retains a
+        // wakeup that arrives between this check and parking.
+        let ready = {
+            let slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(slot.slot, AheadSlot::Requested) {
+                continue;
+            }
+            matches!(slot.slot, AheadSlot::Ready(_))
+        };
+        if prediction_enabled && v341_separate_worker().is_none()
+            && prediction.has_pending(&V341_PREDICTION) { continue; }
+        if ready {
+            std::thread::park_timeout(AHEAD_CHECK);
+        } else {
+            std::thread::park();
+        }
+    }
+}
+
+// Only an authoritative no-fit may prepare a heap, and only once per
+// request. Even after successful preparation the arena must be obtained
+// through the normal existing-piece-only path, not assumed reserved.
+fn ahead_with_precreate<T>(
+    first: Result<T, AheadFailure>,
+    enabled: bool,
+    prepare: impl FnOnce() -> Result<(), AheadFailure>,
+    retry: impl FnOnce() -> Result<T, AheadFailure>,
+) -> Result<T, AheadFailure> {
+    match first {
+        Err(AheadFailure::NoFit) if enabled => {
+            prepare()?;
+            retry()
+        }
+        other => other,
+    }
+}
+
+fn classify_ahead_error(error: crate::heaps::UploadAheadError) -> AheadFailure {
+    match error {
+        crate::heaps::UploadAheadError::NoFit => AheadFailure::NoFit,
+        crate::heaps::UploadAheadError::Failed => AheadFailure::Hard,
+    }
+}
+
+// Unknown RAM, driver/Map failure and pressure after creation remain hard
+// failures. Called only by the single ahead worker while its slot is Creating.
+// No resource is allocated or dropped under AHEAD or QUEUE.
+fn make_ahead_v28() -> Result<Arena, AheadFailure> {
+    if !ahead_ram_ok() {
+        return Err(AheadFailure::Hard);
+    }
+
+    let host = crate::host::host().ok_or(AheadFailure::Hard)?;
+    let existing = || {
+        let attempt = arena_diag::begin(arena_diag::Kind::Ahead, ARENA);
+        let result = host.upload_buffer_ahead_v28(ARENA);
+        attempt.finish(result.is_ok());
+        // Pressure can change even during a failed driver call.
+        if !ahead_ram_ok() {
+            if result.is_ok() { arena_diag::ahead_pressure_drop(); }
+            return Err(AheadFailure::Hard);
+        }
+        result.map_err(classify_ahead_error)
+    };
+    let first = existing();
+    let (buffer, data) = ahead_with_precreate(
+        first,
+        crate::perf_flags::heap_v28_precreate(),
+        || {
+            if !ahead_ram_ok() {
+                return Err(AheadFailure::Hard);
+            }
+            AHEAD_PRECREATE_COUNTS[0].fetch_add(1, Relaxed);
+
+            let result = host.prepare_upload_heap_ahead(ARENA).map_err(classify_ahead_error);
+            let result = if ahead_ram_ok() { result } else { Err(AheadFailure::Hard) };
+            AHEAD_PRECREATE_COUNTS[match result {
+                Ok(()) => 1,
+                Err(AheadFailure::NoFit) => 2,
+                Err(AheadFailure::Hard) => 3,
+            }].fetch_add(1, Relaxed);
+            result
+        },
+        || {
+            if !ahead_ram_ok() {
+                return Err(AheadFailure::Hard);
+            }
+            let result = existing();
+            if result.is_ok() {
+                AHEAD_PRECREATE_COUNTS[4].fetch_add(1, Relaxed);
+            }
+            result
+        },
+    )?;
+    crate::host::name(&buffer, || "texture events' standby upload memory".into());
+    Ok(Arena::new(buffer,data,trace::Source::TexAhead))
+}
+
+pub(crate) fn report_upload_ahead() {
+    arena_diag::report();
+    if crate::perf_flags::heap_v341_prediction_enabled() {
+        let [offered, evaluated, calls, driver_attempts, spawn_failures] =
+            V341_WORK.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(offered, evaluated, calls, driver_attempts, spawn_failures,
+            separate_worker = v341_separate_worker().is_some(), "heap V3.4.1 prediction worker cumulative");
+    }
+    if crate::perf_flags::heap_v30_standby() || crate::perf_flags::heap_v30_predict() || crate::perf_flags::heap_v30_diag() {
+        let [forecast_requests,skipped,proactive_attempts,proactive_ok,proactive_deferred,standby_used,standby_dropped,standby_byte_ms] =
+            V30_AHEAD.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(forecast_requests,skipped,proactive_attempts,proactive_ok,proactive_deferred,
+            standby_used,standby_dropped,standby_byte_ms,"heap V3 standby cumulative");
+    }
+    if crate::perf_flags::heap_v27() {
+        tracing::info!(
+            hits = AHEAD_COUNTS[0].load(Relaxed),
+            inline_misses = AHEAD_COUNTS[1].load(Relaxed),
+            created = AHEAD_COUNTS[2].load(Relaxed),
+            failed = AHEAD_COUNTS[3].load(Relaxed),
+            pressure_drops = AHEAD_COUNTS[4].load(Relaxed),
+            "texture upload-ahead cumulative"
+        );
+        if crate::perf_flags::heap_v28() {
+            tracing::info!(
+                no_fit = AHEAD_V28_COUNTS[0].load(Relaxed),
+                hard_failures = AHEAD_V28_COUNTS[1].load(Relaxed),
+                recovery_requests = AHEAD_V28_COUNTS[2].load(Relaxed),
+                inline_rechecks_saved = AHEAD_V28_COUNTS[3].load(Relaxed),
+                "texture upload-ahead V2.8 recovery cumulative"
+            );
+            if crate::perf_flags::heap_v28_precreate() {
+                tracing::info!(
+                    attempts = AHEAD_PRECREATE_COUNTS[0].load(Relaxed),
+                    prepared = AHEAD_PRECREATE_COUNTS[1].load(Relaxed),
+                    no_fit = AHEAD_PRECREATE_COUNTS[2].load(Relaxed),
+                    hard_failures = AHEAD_PRECREATE_COUNTS[3].load(Relaxed),
+                    arenas_recovered = AHEAD_PRECREATE_COUNTS[4].load(Relaxed),
+                    "texture upload-ahead precreate cumulative"
+                );
+            }
+        }
+    }
+}
+
+// Called only outside QUEUE. Producers never wait for the worker or its
+// slot lock. Exactly one successful request may start the worker.
+fn request_ahead() {
+    if AHEAD_THREAD.get().is_some_and(Option::is_none) {
+        return;
+    }
+    if crate::perf_flags::heap_v30_standby() && AHEAD_ACTIVE.load(Relaxed) {
+        // Ready/creating/requested; original authoritative slot would
+        // reject this request anyway. Never suppress Idle/recovery.
+        if crate::perf_flags::heap_v30_diag() { V30_AHEAD[1].fetch_add(1,Relaxed); }
+        return;
+    }
+    let requested = AHEAD.try_lock().is_ok_and(|mut slot| {
+        if !slot.request(Instant::now()) {
+            return false;
+        }
+        update_ahead_hint(&slot);
+        if crate::perf_flags::heap_v28() && AHEAD_RECOVERING.swap(false, Relaxed) {
+            AHEAD_V28_COUNTS[2].fetch_add(1, Relaxed);
+        }
+        true
+    });
+    if !requested {
+        return;
+    }
+    let worker = AHEAD_THREAD.get_or_init(|| {
+        match std::thread::Builder::new().name("larp-upload-ahead".into()).spawn(ahead_worker) {
+            Ok(thread) => Some(thread.thread().clone()),
+            Err(e) => {
+                tracing::warn!("texture upload-ahead worker unavailable: {e}");
+                AHEAD_COUNTS[3].fetch_add(1, Relaxed);
+                None
+            }
+        }
+    });
+    if let Some(worker) = worker {
+        worker.unpark();
+    }
+}
+
+#[cfg(test)]
+mod upload_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn v341_worker_credit_consumed_while_driver_in_flight() {
+        let mailbox = PredictionMailbox::new();
+        let mut slot = Ahead::new();
+        let time = Instant::now();
+        mailbox.set_active(4 * CREDIT_MIB + 511, 1);
+        assert!(slot.request(time) && slot.begin());
+        slot.complete(Some(11), time);
+        mailbox.set_ready(true, 1);
+        assert_eq!(mailbox.usable_credit(1), ARENA + 4 * CREDIT_MIB);
+        assert!(mailbox.offer(1));
+        let mut cursor = PredictionCursor::default();
+        let old = cursor.claim(&mailbox, 1).unwrap();
+        cursor.begin_call(1);
+
+        // The driver is still running: consume Ready, then publish the
+        // new active remainder. The transfer never counts the arena twice.
+        mailbox.set_ready(false, 2);
+        assert_eq!(slot.take(), Some(11));
+        assert_eq!(mailbox.ready_generation(), None);
+        assert_eq!(mailbox.usable_credit(2), 4 * CREDIT_MIB);
+        mailbox.set_active(28 * CREDIT_MIB, 2);
+        assert_eq!(mailbox.usable_credit(2), 28 * CREDIT_MIB);
+        assert!(!mailbox.offer(2));
+
+        // The separate standby worker can already publish another arena.
+        assert!(slot.request(time) && slot.begin());
+        slot.complete(Some(22), time);
+        mailbox.set_ready(true, 3);
+        assert_eq!(mailbox.usable_credit(3), 60 * CREDIT_MIB);
+        assert!(mailbox.offer(3));
+        // Completion of old driver work must not close the new generation.
+        cursor.complete_call(&mailbox, true);
+        let new = cursor.claim(&mailbox, 3).unwrap();
+        assert!(new > old);
+        assert_eq!(mailbox.usable_credit(132), 0);
+        mailbox.set_active(28 * CREDIT_MIB + 123, 132);
+        assert_eq!(mailbox.usable_credit(132), 60 * CREDIT_MIB);
+        mailbox.set_active(ARENA, 133);
+        assert_eq!(mailbox.usable_credit(133), 2 * ARENA);
+    }
+
+    #[test]
+    fn v341_worker_coalesces_and_retries_only_fresh_demand() {
+        let mailbox = PredictionMailbox::new();
+        mailbox.set_ready(true, 0);
+        let mut cursor = PredictionCursor::default();
+        for now in [0, 32, 64] {
+            assert!(mailbox.offer(now));
+            assert!(!mailbox.offer(now + 1));
+            assert!(cursor.claim(&mailbox, now).is_some());
+            assert_eq!(cursor.claim(&mailbox, now), None);
+            cursor.begin_call(now);
+            // Gate busy, pressure, or capacity sufficient: no CreateHeap.
+            cursor.complete_call(&mailbox, false);
+        }
+        // A bounded burst of failed admissions backs off without timers.
+        for now in [96, 128, 160] {
+            assert!(mailbox.offer(now));
+            assert_eq!(cursor.claim(&mailbox, now), None);
+        }
+        assert_eq!(cursor.claim(&mailbox, 192), None); // no new demand
+        assert!(mailbox.offer(192));
+        assert!(cursor.claim(&mailbox, 192).is_some());
+        cursor.begin_call(192);
+        cursor.complete_call(&mailbox, true);
+        // Even a driver result discarded before publication counts as an
+        // attempt: no more speculative driver work for this Ready generation.
+        assert!(!mailbox.offer(1024));
+        assert_eq!(cursor.claim(&mailbox, 1024), None);
+    }
+
+    #[test]
+    fn v341_worker_attributes_driver_attempt_to_its_own_call() {
+        use crate::heaps::{UploadAheadError::{Failed, NoFit}, UploadPreparationResult};
+        let mailbox = PredictionMailbox::new();
+        mailbox.set_ready(true, 0);
+        let mut cursor = PredictionCursor::default();
+        assert!(mailbox.offer(0));
+        let generation = cursor.claim(&mailbox, 0).unwrap();
+        cursor.begin_call(0);
+        // The actual production tracker is entered for the prediction, but
+        // only the concurrent legacy call enters its driver. No GPU needed.
+        let outcome = UploadPreparationResult::track(|_| {
+            std::thread::scope(|scope| {
+                let legacy = scope.spawn(|| UploadPreparationResult::track(|attempt| {
+                    attempt.run_driver(|| ());
+                    Ok(())
+                })).join().unwrap();
+                assert!(legacy.driver_started);
+                assert_eq!(legacy.result, Ok(()));
+            });
+            Err(NoFit)
+        });
+        assert_eq!(outcome.result, Err(NoFit));
+        assert!(!outcome.driver_started);
+        cursor.complete_call(&mailbox, outcome.driver_started);
+        assert!(mailbox.offer(32));
+        assert_eq!(cursor.claim(&mailbox, 32), Some(generation));
+
+        // Both failure and discarded success/NoFit must close the generation
+        // if this call entered the driver, irrespective of its final result.
+        for result in [Err(Failed), Ok(()), Err(NoFit)] {
+            let mailbox = PredictionMailbox::new();
+            mailbox.set_ready(true, 0);
+            let mut cursor = PredictionCursor::default();
+            assert!(mailbox.offer(0));
+            cursor.claim(&mailbox, 0).unwrap();
+            cursor.begin_call(0);
+            let outcome = UploadPreparationResult::track(|attempt| {
+                attempt.run_driver(|| ());
+                result
+            });
+            assert_eq!(outcome.result, result);
+            assert!(outcome.driver_started);
+            cursor.complete_call(&mailbox, outcome.driver_started);
+            assert!(!mailbox.offer(1024));
+            assert_eq!(cursor.claim(&mailbox, 1024), None);
+        }
+    }
+
+    #[test]
+    fn v341_worker_rounded_credit_refresh_is_bounded() {
+        let mailbox = PredictionMailbox::new();
+        mailbox.set_active(10 * CREDIT_MIB + 512, 0);
+        let first = mailbox.credit.load(Acquire);
+        mailbox.set_active(10 * CREDIT_MIB, 1);
+        assert_eq!(mailbox.credit.load(Acquire), first);
+        mailbox.set_active(10 * CREDIT_MIB, 32);
+        assert_ne!(mailbox.credit.load(Acquire), first);
+        mailbox.set_active(10 * CREDIT_MIB - 512, 33);
+        assert_eq!(mailbox.usable_credit(33), 9 * CREDIT_MIB);
+        assert_eq!(mailbox.usable_credit(162), 0);
+    }
+
+    #[test]
+    fn v341_worker_stale_requests_and_spawn_failure_fall_back() {
+        let mailbox = PredictionMailbox::new();
+        let worker = OnceLock::<Option<u32>>::new();
+        assert!(prediction_worker_target(&worker).is_none());
+        mailbox.set_ready(true, 0);
+        assert!(mailbox.offer(0)); // producer arrives before worker startup
+        assert_eq!(worker.get_or_init(|| None), &None);
+        assert!(prediction_worker_target(&worker).is_none()); // shared fallback
+        let mut shared = PredictionCursor::default();
+        assert!(shared.claim(&mailbox, 0).is_some()); // pending wake survives
+        assert!(mailbox.offer(32));
+        mailbox.set_ready(false, 33);
+        assert_eq!(shared.claim(&mailbox, 33), None); // old Ready gone
+        mailbox.set_ready(true, 34);
+        assert!(mailbox.offer(34)); // new generation supersedes old epoch
+        assert_eq!(shared.claim(&mailbox, 128), None); // no stale work
+        assert!(mailbox.offer(128));
+        assert!(shared.claim(&mailbox, 128).is_some());
+    }
+
+    #[test]
+    fn v341_worker_unpark_before_park_preserves_coalesced_request() {
+        let mailbox = PredictionMailbox::new();
+        mailbox.set_ready(true, 0);
+        let checked = AtomicBool::new(false);
+        let proceed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut cursor = PredictionCursor::default();
+                assert_eq!(cursor.claim(&mailbox, 0), None);
+                checked.store(true, std::sync::atomic::Ordering::Release);
+                while !proceed.load(Acquire) { std::thread::yield_now(); }
+                // The producer has already unparked us. No intervening
+                // park-based synchronization primitive consumes that token.
+                std::thread::park();
+                assert!(cursor.claim(&mailbox, 32).is_some());
+                assert_eq!(cursor.claim(&mailbox, 32), None);
+            });
+            while !checked.load(Acquire) { std::thread::yield_now(); }
+            assert!(mailbox.offer(32));
+            assert!(!mailbox.offer(33));
+            worker.thread().unpark();
+            proceed.store(true, std::sync::atomic::Ordering::Release);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn v341_worker_same_causal_workload_shared_vs_separate() {
+        // Exercise the real standby and prediction state machines with
+        // a controlled fake driver. Native Upload gate/join tests remain in
+        // heaps.rs; this isolates the scheduling difference without sleeps.
+        for separate in [false, true] {
+            let mailbox = PredictionMailbox::new();
+            let route = OnceLock::<Option<u32>>::new();
+            route.get_or_init(|| separate.then_some(1));
+            let mut slot = Ahead::new();
+            let time = Instant::now();
+            assert!(slot.request(time) && slot.begin());
+            slot.complete(Some(11), time);
+            mailbox.set_ready(true, 0);
+            assert!(mailbox.offer(0));
+            let growth_gate = Mutex::new(());
+            let creates = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let mailbox_ref = &mailbox;
+                let gate_ref = &growth_gate;
+                let creates_ref = &creates;
+                let prediction = scope.spawn(move || {
+                    let mut cursor = PredictionCursor::default();
+                    assert!(cursor.claim(mailbox_ref, 0).is_some());
+                    cursor.begin_call(0);
+                    let _gate = gate_ref.try_lock().unwrap();
+                    creates_ref.fetch_add(1, Relaxed);
+                    entered_tx.send(()).unwrap();
+                    if release_rx.recv().is_ok() { cursor.complete_call(mailbox_ref, true); }
+                });
+                entered_rx.recv().unwrap();
+                mailbox.set_ready(false, 1);
+                assert_eq!(slot.take(), Some(11));
+                assert!(slot.request(time));
+                let create_standby = |slot: &mut Ahead<u32>| {
+                    assert!(slot.begin());
+                    // There is already usable capacity. This is the same
+                    // existing-only branch used by make_ahead_v28.
+                    let made = ahead_with_precreate(Ok(22), true,
+                        || panic!("existing fit must not grow"),
+                        || panic!("existing fit must not retry")).unwrap();
+                    slot.complete(Some(made), time);
+                    mailbox.set_ready(true, 2);
+                };
+                if prediction_worker_target(&route).is_some() {
+                    create_standby(&mut slot);
+                    assert!(matches!(slot.slot, AheadSlot::Ready(22)));
+                    // A real NoFit still cannot start a second driver call.
+                    // The standby's recovery attempt is try-only.
+                    let miss = ahead_with_precreate::<u32>(Err(AheadFailure::NoFit), true,
+                        || growth_gate.try_lock().map(|_| ()).map_err(|_| AheadFailure::NoFit),
+                        || panic!("busy growth gate must not retry"));
+                    assert_eq!(miss, Err(AheadFailure::NoFit));
+                } else {
+                    assert!(matches!(slot.slot, AheadSlot::Requested));
+                }
+                assert_eq!(creates.load(Relaxed), 1);
+                release_tx.send(()).unwrap();
+                prediction.join().unwrap();
+                if prediction_worker_target(&route).is_none() {
+                    create_standby(&mut slot);
+                }
+                assert!(matches!(slot.slot, AheadSlot::Ready(22)));
+                assert_eq!(creates.load(Relaxed), 1);
+                assert!(growth_gate.try_lock().is_ok());
+            });
+        }
+    }
+
+    #[test]
+    fn only_one_requested_creating_or_ready_slot() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(!ahead.request(now));
+        assert!(ahead.take().is_none());
+        assert!(ahead.begin());
+        assert!(!ahead.begin());
+        assert!(!ahead.request(now));
+        assert!(ahead.take().is_none());
+        ahead.complete(Some(7), now);
+        assert!(!ahead.request(now));
+        assert!(!ahead.begin());
+        assert_eq!(ahead.take(), Some(7));
+        assert_eq!(ahead.take(), None);
+        assert!(ahead.request(now));
+    }
+
+    #[test]
+    fn failed_refill_and_pressure_discard_back_off() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete(None, now);
+        assert!(!ahead.request(now));
+        assert!(!ahead.request(now + AHEAD_RETRY / 2));
+        let retry = now + AHEAD_RETRY;
+        assert!(ahead.request(retry));
+        assert!(ahead.begin());
+        ahead.complete(Some(42), retry);
+        assert_eq!(ahead.discard(retry), Some(42));
+        assert!(ahead.take().is_none());
+        assert!(!ahead.request(retry));
+        assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn pressure_discard_cannot_cancel_an_inflight_refill() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        assert_eq!(ahead.discard(now), None);
+        assert!(!ahead.request(now));
+        ahead.complete(Some(1), now);
+        assert_eq!(ahead.take(), Some(1));
+    }
+
+    #[test]
+    fn confirmed_no_fit_retries_early_but_hard_failures_do_not() {
+        let now = Instant::now();
+        let mut ahead = Ahead::<u32>::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, now, ahead_retry(AheadFailure::NoFit));
+        assert!(!ahead.request(now + AHEAD_NOFIT_RETRY / 2));
+        let retry = now + AHEAD_NOFIT_RETRY;
+        assert!(ahead.request(retry));
+        assert!(!ahead.request(retry));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, retry, ahead_retry(AheadFailure::Hard));
+        assert!(!ahead.request(retry + AHEAD_NOFIT_RETRY));
+        assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn no_fit_recovery_preserves_single_slot_and_pressure_cooldown() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, now, ahead_retry(AheadFailure::NoFit));
+        let retry = now + AHEAD_NOFIT_RETRY;
+        assert!(ahead.request(retry));
+        assert!(ahead.begin());
+        assert!(!ahead.request(retry + AHEAD_RETRY));
+        ahead.complete(Some(17), retry);
+        assert!(!ahead.request(retry + AHEAD_RETRY));
+        assert_eq!(ahead.discard(retry), Some(17));
+        assert_eq!(ahead.take(), None);
+        assert!(!ahead.request(retry + AHEAD_NOFIT_RETRY));
+        assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn precreate_is_opt_in_and_only_for_authoritative_no_fit() {
+        assert_eq!(
+            ahead_with_precreate(Ok(7), true, || panic!("already fits"), || panic!("already fits")),
+            Ok(7)
+        );
+        assert_eq!(
+            ahead_with_precreate::<u32>(
+                Err(AheadFailure::NoFit), false, || panic!("disabled"), || panic!("disabled"),
+            ),
+            Err(AheadFailure::NoFit)
+        );
+        assert_eq!(
+            ahead_with_precreate::<u32>(
+                Err(AheadFailure::Hard), true, || panic!("hard failure"), || panic!("hard failure"),
+            ),
+            Err(AheadFailure::Hard)
+        );
+    }
+
+    #[test]
+    fn successful_precreate_retries_once_and_preserves_retry_result() {
+        assert_eq!(
+            ahead_with_precreate(Err(AheadFailure::NoFit), true, || Ok(()), || Ok(42)),
+            Ok(42)
+        );
+        for failure in [AheadFailure::NoFit, AheadFailure::Hard] {
+            assert_eq!(
+                ahead_with_precreate::<u32>(Err(AheadFailure::NoFit), true, || Ok(()), || Err(failure)),
+                Err(failure)
+            );
+            assert_eq!(
+                ahead_with_precreate::<u32>(
+                    Err(AheadFailure::NoFit), true, || Err(failure), || panic!("prepare failed"),
+                ),
+                Err(failure)
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1895,6 +2995,25 @@ enum Want {
     Arena,
 }
 
+#[path = "tex_arena_diag.rs"]
+mod arena_diag;
+
+impl Want {
+    fn diag_kind(&self) -> arena_diag::Kind {
+        match self {
+            Want::Own(_) => arena_diag::Kind::Own,
+            Want::Arena => arena_diag::Kind::Arena,
+        }
+    }
+
+    fn diag_bytes(&self) -> u64 {
+        match self {
+            Want::Own(len) => *len,
+            Want::Arena => ARENA,
+        }
+    }
+}
+
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
     Own(ID3D12Resource, *mut u8),
@@ -1907,8 +3026,11 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    let mut trace_scope = trace::Scope::new(match &want {Want::Arena=>trace::Source::TexArena,Want::Own(_)=>trace::Source::TexOwn},want.diag_bytes());
+    let attempt = arena_diag::begin(want.diag_kind(), want.diag_bytes());
+
     let host = crate::host::host()?;
-    Some(match want {
+    let made = match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
             Made::Own(buffer, data)
@@ -1916,9 +3038,12 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena::new(buffer,data,trace::Source::TexArena))
         }
-    })
+    };
+    attempt.finish(true);
+    trace_scope.success();
+    Some(made)
 }
 
 impl Queue {
@@ -1948,7 +3073,11 @@ impl Queue {
         let len = len.next_multiple_of(PLACEMENT);
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                Some(Made::Arena(a)) => {
+                    // A standby was already published under AHEAD.
+                    if a.trace_source != trace::Source::TexAhead as u64 { a.trace_install(false); }
+                    self.arena.replace(a).map(|old| {old.trace_remove(); Made::Arena(old)})
+                }
                 _ => return Err(Want::Arena),
             }
         } else {
@@ -1956,7 +3085,17 @@ impl Queue {
         };
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
+        let credit_now = crate::perf_flags::heap_v341_prediction_enabled().then(crate::heaps::reserve_now_ms);
+        if let Some(now) = credit_now {
+            V341_PREDICTION.set_active(ARENA.saturating_sub(at + len), now);
+        }
         a.used += len;
+        if a.trace_id != 0 {
+            trace::event(trace::Event::ArenaCut,a.trace_id,at,len,trace::current_id(),a.trace_source);
+        }
+        if crate::perf_flags::heap_v30_predict() || crate::perf_flags::heap_v30_standby() {
+            reserve_v30::observe_cut(credit_now.unwrap_or_else(crate::heaps::reserve_now_ms),len);
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -2032,6 +3171,9 @@ static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
 /// outside it. After each unlock, recheck both the caller's condition and
 /// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    if crate::perf_flags::heap_v27() {
+        return upload_then_tuned(len, may, then);
+    }
     let shared = crate::perf_flags::upload_arena_shared();
     let mut waiting = None;
     // COM releases can enter the driver. Retire arenas after unlocking.
@@ -2148,6 +3290,256 @@ fn make_ahead() {
     if !sent {
         with_queue(|q| q.making = false);
         ARENA_MADE.notify_all();
+    }
+}
+
+fn upload_then_tuned<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let mut trace_scope = trace::Scope::new(trace::Source::TextureLogical,len);
+    let _ = crate::perf_flags::heap_v30_predict();
+    let _ = crate::perf_flags::heap_v30_standby();
+    let _ = crate::perf_flags::heap_v341_prediction_enabled();
+    let _ = crate::perf_flags::heap_v341_reeval();
+    let then = |q: &mut Queue, cut: Cut| { trace_scope.success(); then(q,cut) };
+    let _ = crate::perf_flags::heap_arena_diag();
+    if len <= OWN_UPLOAD && crate::perf_flags::heap_v27() {
+        return upload_then_ahead(len, may, then);
+    }
+    let kind = if len > OWN_UPLOAD { arena_diag::Kind::Own } else { arena_diag::Kind::Arena };
+    let want = {
+
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            arena_diag::may_rejected(kind, false);
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => {
+                arena_diag::payload(kind, len);
+                return Some(then(q, cut));
+            }
+            Err(want) => want,
+        }
+    };
+    arena_diag::request(want.diag_kind(), want.diag_bytes());
+    let made = make_upload(want)?;
+
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    if !may(q) {
+        arena_diag::may_rejected(kind, true);
+        drop(g);
+        drop(made);
+        return None;
+    }
+    let redundant = crate::perf_flags::heap_arena_diag() && len <= OWN_UPLOAD
+        && q.arena.as_ref().is_some_and(|a| a.used + len.next_multiple_of(PLACEMENT) <= ARENA);
+    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    if redundant { arena_diag::redundant(kind); } else { arena_diag::installed(kind); }
+    arena_diag::payload(kind, len);
+    let r = then(q, cut);
+    drop(g);
+
+    drop(spare);
+    Some(r)
+}
+
+// Only small arena cuts use upload-ahead. Large dedicated allocations,
+// queue accounting, and the original synchronous fallback are unchanged.
+fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let v28 = crate::perf_flags::heap_v28();
+    let coordinate = crate::perf_flags::heap_arena_singleflight();
+    // On a miss, one immediate recheck lets a producer that has just
+    // installed an arena or a standby satisfy this cut. No wait or spin.
+    let ordinary_attempts = if v28 { 2 } else { 1 };
+    let attempts = ordinary_attempts + usize::from(coordinate);
+    let mut growth = None;
+    for attempt in 0..attempts {
+        // All previous QUEUE guards have been dropped. Never wait here
+        // while holding QUEUE; the worker does not need ARENA_GROWTH.
+        if coordinate && attempt == ordinary_attempts {
+            arena_diag::request(arena_diag::Kind::Arena, ARENA);
+            growth = Some(lock_arena_growth());
+        }
+
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            arena_diag::may_rejected(arena_diag::Kind::Arena, false);
+            if growth.is_some() { arena_diag::gate_denied(); }
+            return None;
+        }
+        let cut = q.cut(len, None).ok().map(|(cut, spare)| (cut, spare, false));
+        // Try the standby only when the current arena cannot fit the cut.
+        // The worker never takes QUEUE; try_lock cannot stall this caller.
+        let cut = cut.or_else(|| {
+            let mut slot = AHEAD.try_lock().ok()?;
+            if matches!(slot.slot, AheadSlot::Ready(_)) { v341_set_ready(false); }
+            let mut arena = slot.take()?;
+            if arena.trace_id != 0 { trace::event(trace::Event::ArenaActivate,arena.trace_id,4,0,0,0); }
+            standby_end(&mut arena,true);
+            // Consuming a fresh standby guarantees the next refill request,
+            // even if the worker's pressure check races with this cut.
+            let requested = slot.request(Instant::now());
+            update_ahead_hint(&slot);
+            debug_assert!(requested);
+            drop(slot);
+            debug_assert_eq!(arena.used, 0);
+            // len <= OWN_UPLOAD and QUEUE is unchanged since the failed cut.
+            let (cut, spare) = q.cut(len, Some(Made::Arena(arena))).ok()?;
+            Some((cut, spare, true))
+        });
+        if let Some((cut, spare, hit)) = cut {
+            if hit { arena_diag::installed(arena_diag::Kind::Ahead); }
+            arena_diag::payload(if hit { arena_diag::Kind::Ahead } else { arena_diag::Kind::Arena }, len);
+            if growth.is_some() { arena_diag::recheck_reuse(hit); }
+            let refill = v30_refill(q,q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
+                || (v28 && AHEAD_RECOVERING.load(Relaxed)));
+            // The piece is already reserved. Wake the next producer before
+            // executing the callback; it will recheck under QUEUE.
+            drop(growth.take());
+            let r = then(q, cut);
+            drop(g);
+
+            drop(spare);
+            v341_demand_wake();
+            if attempt != 0 && attempt < ordinary_attempts {
+                AHEAD_V28_COUNTS[3].fetch_add(1, Relaxed);
+            }
+            if hit {
+                AHEAD_COUNTS[0].fetch_add(1, Relaxed);
+                if let Some(Some(worker)) = AHEAD_THREAD.get() {
+                    worker.unpark();
+                }
+            } else if refill {
+                request_ahead();
+            }
+            return Some(r);
+        }
+    }
+    // The ahead worker remains independent. With singleflight enabled,
+    // only one mandatory arena creator can reach this point at once.
+    AHEAD_COUNTS[1].fetch_add(1, Relaxed);
+    if !coordinate { arena_diag::request(arena_diag::Kind::Arena, ARENA); }
+    let made = make_upload(Want::Arena)?;
+
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    if !may(q) {
+        arena_diag::may_rejected(arena_diag::Kind::Arena, true);
+        drop(g);
+        drop(growth.take());
+        drop(made);
+        return None;
+    }
+    let redundant = crate::perf_flags::heap_arena_diag()
+        && q.arena.as_ref().is_some_and(|a| a.used + len.next_multiple_of(PLACEMENT) <= ARENA);
+    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    if redundant { arena_diag::redundant(arena_diag::Kind::Arena); } else { arena_diag::installed(arena_diag::Kind::Arena); }
+    arena_diag::payload(arena_diag::Kind::Arena, len);
+    // A successful mandatory allocation has just demonstrated capacity.
+    // Try the standby even below the usual refill threshold, without
+    // bypassing either cooldown or the single-slot admission rule.
+    let refill = v30_refill(q,v28 || q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT));
+    // Publish the arena/cut before releasing the gate, but never hold it
+    // while calling the callback, destroying the old arena or refilling.
+    drop(growth.take());
+    let r = then(q, cut);
+    drop(g);
+
+    drop(spare);
+    v341_demand_wake();
+    if refill {
+        request_ahead();
+    }
+    Some(r)
+}
+
+static ARENA_GROWTH: Mutex<()> = Mutex::new(());
+
+struct ArenaGrowthGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+    held: Option<Instant>,
+}
+
+impl Drop for ArenaGrowthGuard {
+    fn drop(&mut self) {
+        let held = self.held.map(|start| start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        drop(self.guard.take());
+        arena_diag::gate_hold(held);
+    }
+}
+
+fn lock_arena_growth() -> ArenaGrowthGuard {
+    let start = arena_diag::gate_start();
+    let (guard, contended) = match ARENA_GROWTH.try_lock() {
+        Ok(g) => (g, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => {
+
+            (ARENA_GROWTH.lock().unwrap_or_else(|e| e.into_inner()), true)
+        }
+    };
+    let held = start.map(|_| Instant::now());
+    arena_diag::gate_end(start, contended);
+    ArenaGrowthGuard { guard: Some(guard), held }
+}
+
+#[cfg(test)]
+mod arena_singleflight_tests {
+    use std::sync::{Barrier, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    // Deterministic two-stage miss/recheck model. Every thread observes
+    // the initial miss before any creator is allowed to publish capacity.
+    fn burst(coordinate: bool, demand: usize) -> u64 {
+        let queue = Mutex::new(0usize);
+        let growth = Mutex::new(());
+        let missed = Barrier::new(demand);
+        let attempts = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..demand {
+                let (queue, growth, missed, attempts) = (&queue, &growth, &missed, &attempts);
+                s.spawn(move || {
+                    assert_eq!(*queue.lock().unwrap(), 0);
+                    missed.wait();
+                    let _gate = coordinate.then(|| growth.lock().unwrap());
+                    if coordinate {
+                        let mut q = queue.lock().unwrap();
+                        if *q != 0 { *q -= 1; return; }
+                    }
+                    attempts.fetch_add(1, Relaxed);
+                    let mut q = queue.lock().unwrap();
+                    if *q == 0 { *q = 4; }
+                    *q -= 1;
+                });
+            }
+        });
+        attempts.load(Relaxed)
+    }
+
+    #[test]
+    fn recheck_prevents_redundant_creates_but_allows_real_demand() {
+        assert_eq!(burst(false, 10), 10);
+        assert_eq!(burst(true, 10), 3);
+        assert_eq!(burst(true, 16), 4);
+    }
+
+    #[test]
+    fn bounded_reader_can_decline_without_blocking_unbounded_reader() {
+        let queue = Mutex::new((256u64 << 20, 0usize));
+        let growth = Mutex::new(());
+        {
+            let _gate = growth.lock().unwrap();
+            let q = queue.lock().unwrap();
+            assert!(q.0 + (1 << 20) > (256 << 20));
+            assert_eq!(q.1, 0);
+            // Return without creating, dropping both guards.
+        }
+        let _gate = growth.try_lock().expect("a declined reader releases gate");
+        let mut q = queue.lock().unwrap();
+        q.1 += 1; // unbounded reader can still create an arena
+        assert_eq!(q.1, 1);
     }
 }
 

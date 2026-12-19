@@ -73,6 +73,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
+    "LARP_LATEWARP_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
@@ -347,6 +348,8 @@ fn build_for_adapter(
         .unwrap_or_else(|| root.join("xess"));
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let latewarp_dir =
+        resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_latewarp.dll");
     child
         .env(
             "LARP_DLSS_PATH",
@@ -368,6 +371,13 @@ fn build_for_adapter(
         .or_else(|| streamline_dir.as_deref().map(Path::as_os_str));
     if let Some(dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
+    }
+    let latewarp_override = ctx
+        .inherited("LARP_LATEWARP_PATH")
+        .is_some_and(|path| !path.is_empty())
+        || std::env::var_os("LARP_LATEWARP_PATH").is_some_and(|path| !path.is_empty());
+    if !latewarp_override && let Some(ref dir) = latewarp_dir {
+        child.env("LARP_LATEWARP_PATH", dir);
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()

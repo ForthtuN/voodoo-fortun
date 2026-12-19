@@ -53,6 +53,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vodka_pgo_training)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
