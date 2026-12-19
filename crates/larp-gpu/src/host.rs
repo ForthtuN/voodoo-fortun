@@ -18386,15 +18386,15 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            let relay_us = h_us[HITCH_RELAY_BASE..].iter().sum::<u64>();
             crate::reflex::frame_load(crate::reflex::Load {
-                gpu_wait_us: h_us[HITCH_GPU_WAIT],
+                gpu_wait_us: h_us[HITCH_GPU_SYNC] + relay_us,
                 present_us: h_us[HITCH_PRESENT],
                 paced_us: h_us[HITCH_FRAME_WAIT],
             });
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
-                let relay_us = h_us[HITCH_RELAY_BASE..].iter().sum::<u64>();
                 let relay_ms = |why: usize| h_us[HITCH_RELAY_BASE + why] as f64 / 1e3;
                 tracing::warn!(
                     frame = crate::frame::current(),
