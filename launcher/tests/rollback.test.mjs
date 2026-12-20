@@ -19,6 +19,7 @@ function fixture(renderMenu = false) {
   const requests = [], notices = []
   const regions = Array.from({ length: 5 }, () => ({ inert: false }))
   const state = {
+    closeDropdown() {}, syncDropdowns() {}, dropdownTarget: field => field,
     modsBusy: false, setupBusy: null, updateRevision: 0, capturingBind: null, regions,
     pathFields: [], cacheEdit: undefined, el: () => null, esc: String, backendText: String,
     starting: false, process: undefined, runtimeBusy: false, updateInstalling: false, updateChecking: false,

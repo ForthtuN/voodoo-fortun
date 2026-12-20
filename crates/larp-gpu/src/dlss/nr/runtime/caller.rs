@@ -1,5 +1,5 @@
 //! Adapted from @Git-Uzair and @morphberry, larpcity/larp#3157 (31cad6e).
-//! Only the verified openNR image sees the alias, only on the thread inside
+//! Only the verified DLSS model sees the alias, only on the thread inside
 //! a direct call, and only for an explicit query about the host executable.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,8 +79,8 @@ unsafe extern "system" fn narrow(module: HMODULE, dst: *mut u8, size: u32) -> u3
     }
 }
 
-const INVALID: &str = "Cannot verify openNR caller imports";
-const RESTORE_FAILED: &str = "Cannot restore openNR import page protection";
+const INVALID: &str = "Cannot verify imports for the direct DLSS model";
+const RESTORE_FAILED: &str = "Cannot restore import page protection for the direct DLSS model";
 
 struct Slot {
     address: usize,
@@ -142,7 +142,7 @@ impl Drop for Imports {
             if let Err(reason) = slot.swap(slot.replacement, slot.original) {
                 tracing::warn!(
                     reason,
-                    "DLSS neural rendering: openNR import rollback error"
+                    "DLSS neural rendering: direct model import rollback error"
                 );
             }
         }
@@ -150,7 +150,8 @@ impl Drop for Imports {
 }
 
 impl Imports {
-    /// The caller owns a live, hash-verified PE32+ DLL until this guard drops.
+    /// The caller must verify the openNR hash or NVIDIA signature before
+    /// installation and keep the PE32+ DLL alive until this guard drops.
     pub(super) unsafe fn install(module: HMODULE) -> Result<Self, &'static str> {
         let mut info = MODULEINFO::default();
         // SAFETY: the current process owns the loaded module and output buffer.

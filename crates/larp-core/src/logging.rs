@@ -433,7 +433,10 @@ fn drain(
                         let _ = file.flush();
                     }
                     let _ = stderr.write_all(&buf);
-                    break;
+                    // Keep draining: a Flush queued behind this error must
+                    // still get its ack in this pass, and the dropped-count
+                    // notice below must not run mid-batch.
+                    continue;
                 }
                 LogMsg::Flush(done) => {
                     ack = Some(done);
@@ -647,6 +650,47 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn flush_behind_an_urgent_error_in_the_same_batch_is_acked() {
+        struct FlushProbe<'a> {
+            ack: Receiver<()>,
+            ack_seen: &'a mut Vec<bool>,
+            output: &'a mut Vec<u8>,
+        }
+
+        impl Write for FlushProbe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.output.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.ack_seen.push(self.ack.try_recv().is_ok());
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (ack, done) = mpsc::sync_channel(1);
+        tx.send(LogMsg::Error(Arc::new(Mutex::new(Some(b"urgent error\n".to_vec()))))).unwrap();
+        tx.send(LogMsg::Line(b"tail\n".to_vec())).unwrap();
+        tx.send(LogMsg::Flush(ack)).unwrap();
+        drop(tx);
+
+        let mut ack_seen = Vec::new();
+        let mut output = Vec::new();
+        drain(
+            rx,
+            &AtomicU64::new(1),
+            &AtomicU64::new(0),
+            FlushProbe { ack: done, ack_seen: &mut ack_seen, output: &mut output },
+            None,
+        );
+        // The drain sends the ack after flushing stderr. The next flush is
+        // the closing pass, so it must already be able to receive the ack.
+        assert_eq!(ack_seen, [false, true]);
+        assert_eq!(output, b"urgent error\ntail\n[logging: dropped 1 events while output was slow]\n");
     }
 
     #[test]

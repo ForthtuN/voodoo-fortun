@@ -219,9 +219,9 @@ void comp_main()
     {
         uint _177 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
         uint _194 = WaveReadLaneFirst(asuint(heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_srv_raw(_177).Load<uint>(shifted(_177, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)].x));
-        _205 = (_194 >> 16u) & 65535u;
-        _206 = ((_194 >> 8u) & 255u) << 4u;
-        _207 = (_194 & 255u) << 4u;
+        _205 = ((_194 >> 16u) & 65535u) | 1u;
+        _206 = ((_194 >> 9u) & 255u) << 4u;
+        _207 = (_194 & 511u) << 4u;
     }
     else
     {

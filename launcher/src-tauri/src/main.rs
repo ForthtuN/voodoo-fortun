@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod benchmark;
 mod bindings;
 mod budget;
 mod config;
@@ -27,7 +28,7 @@ mod tests_contract;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,7 @@ struct Launcher {
     settings_io: Arc<Mutex<bool>>,
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
+    benchmark: Arc<benchmark::Control>,
 }
 
 impl Launcher {
@@ -60,6 +62,7 @@ impl Launcher {
             settings_io: Arc::default(),
             session: Arc::default(),
             runner: process::Runner::default(),
+            benchmark: Arc::default(),
         }
     }
 }
@@ -733,6 +736,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("virage", "https://github.com/VIrage-bench/VIrage"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -972,6 +976,8 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+    #[cfg(all(target_os = "linux", not(test)))]
+    platform::prefer_software_webview();
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
     std::hint::black_box(concat!(
@@ -991,6 +997,9 @@ fn main() {
                 && (window.state::<Launcher>().runner.busy() || updater::busy())
             {
                 api.prevent_close();
+            }
+            if matches!(event, WindowEvent::Destroyed) {
+                window.state::<Launcher>().benchmark.stop();
             }
             window_state::event(window, event);
         })
@@ -1016,6 +1025,12 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            benchmark_history,
+            open_benchmark_run,
+            delete_benchmark_run,
+            start_benchmark,
+            stop_benchmark,
+            save_benchmark_report,
             diagnostics::build_diagnostics,
             runtime_status,
             runtimes::open_runtime_folder,
@@ -1091,4 +1106,100 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     assert!(!portable_directory(dir));
     fs::write(dir.join("launcher-config.json"), b"{}").unwrap();
     assert!(portable_directory(dir));
+}
+
+#[tauri::command]
+fn benchmark_history(state: State<'_, Launcher>, cache_dir: PathBuf) -> benchmark::Overview {
+    benchmark::overview(&state.base, &state.benchmark, &cache_dir)
+}
+
+#[tauri::command]
+fn open_benchmark_run(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    reply(benchmark::run_directory(&state.base, &id).and_then(|dir| open_directory(&dir)))
+}
+
+#[tauri::command]
+async fn delete_benchmark_run(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, _settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        reply(benchmark::delete_run(&state.base, &id, &state.benchmark))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+struct ActiveBenchmark<'a>(&'a benchmark::Control);
+
+impl Drop for ActiveBenchmark<'_> {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Release);
+    }
+}
+
+#[test]
+fn benchmark_unwind_clears_active() {
+    let control = benchmark::Control::default();
+    control.active.store(true, Ordering::Release);
+    let result = std::panic::catch_unwind(|| {
+        let _active = ActiveBenchmark(&control);
+        panic!("runner stopped unexpectedly");
+    });
+    assert!(result.is_err());
+    assert!(!control.active.load(Ordering::Acquire));
+}
+
+#[tauri::command]
+async fn start_benchmark(
+    state: State<'_, Launcher>,
+    config: Config,
+    request: benchmark::Request,
+) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another installation or update is already in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Close the game before starting VIrage.".into());
+        }
+        // The operation lock serializes starts and run deletion.
+        let cancel = state.benchmark.reset();
+        state.benchmark.active.store(true, Ordering::Release);
+        let _active = ActiveBenchmark(&state.benchmark);
+        reply(benchmark::run(&state.base, &config, &request, &cancel))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn stop_benchmark(state: State<'_, Launcher>) {
+    state.benchmark.stop();
+}
+
+#[tauri::command]
+async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > 16 * 1024 * 1024 {
+        return Err("Invalid benchmark report image".into());
+    }
+    async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("PNG", &["png"])
+            .set_file_name("vodka-virage-benchmark.png")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        reply(settings::atomic_write(&path, &png))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

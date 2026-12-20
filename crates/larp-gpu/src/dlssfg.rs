@@ -62,8 +62,8 @@
 //!   input copies are released; the title's presents go the plain way, as
 //!   in a run that never had frame generation;
 //! - DLSS on, off, or from one count to another: Streamline is given the
-//!   new options ([`crate::streamline::dlssg`]); it keeps its resources
-//!   while off;
+//!   new options ([`crate::streamline::dlssg`]). Only temporary pauses,
+//!   re-arms and resizes keep resources while off;
 //! - from one generator to the other: the one before goes off first, then
 //!   the other comes on as above; the generation starts anew.
 //!
@@ -419,6 +419,14 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+// GENERATED_EACH is the configured count, published before creation can
+// fail. Publish headroom only after FSR generation or a healthy DLSS-G status.
+static RESERVED_EACH: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn reserved_generated_each() -> u32 {
+    RESERVED_EACH.load(Relaxed)
 }
 
 /// The generator that generates now.
@@ -1597,10 +1605,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), crate::planes::Layer::Scene);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, crate::planes::Layer::Overlay);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1791,6 +1799,9 @@ pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 /// off: what failed would fail again.
 fn give_up(generator: Generator, why: std::fmt::Arguments) {
     if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
+        if running() == Some(generator) {
+            RESERVED_EACH.store(0, Relaxed);
+        }
         let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
             "the other generator takes over where it can"
         } else {
@@ -1900,6 +1911,7 @@ fn switch(
             // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
         }
+        RESERVED_EACH.store(0, Relaxed);
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         OBSERVED.clear();
@@ -1972,7 +1984,7 @@ pub(crate) fn present(
     // Resolve the old owner before starting another. Both inactive sides
     // keep draining even on the selected generator's zero-count route.
     if next != Some(Generator::Dlss) && running() == Some(Generator::Dlss) {
-        streamline_off();
+        streamline_off(next);
     }
     if next != Some(Generator::Fsr) {
         let mut fsr = held(&PRESENTING);
@@ -2080,6 +2092,7 @@ pub(crate) fn present(
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
     };
     if p.refused == Some(wanted) {
+        RESERVED_EACH.store(0, Relaxed);
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
@@ -2184,6 +2197,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
+        RESERVED_EACH.store(0, Relaxed);
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -2201,6 +2215,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
     }
+    RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
@@ -2260,21 +2275,33 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+// A reset can discard the preceding present without invalidating the
+// enabled feature. Only the SDK status determines its reserve.
+fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
+    if matches!(state, Some((0, _, _))) { active } else { 0 }
+}
+
 /// Takes in `state`, what Streamline says of the preceding present, with
 /// `active` frames asked for to each of the title's. Only a `continuous`
 /// reading that shows generated frames counts as generating.
 fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+    RESERVED_EACH.store(streamline_reserve(active, state), Relaxed);
     let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
     SL_PRESENTS.store(history, Relaxed);
     let presented = (history & 0xff) as u32;
     OBSERVED.shown(Backend::Dlss, presented.min(active + 1));
 }
 
-/// Streamline shows no generated frames from here: off, paused, failed,
-/// set anew or resized.
-fn forget_streamline() {
+/// A pause invalidates the observed rate, but Streamline retains its resources.
+/// Keep the last healthy reserve for the first frame back from a menu.
+fn pause_streamline() {
     SL_PRESENTS.store(0, Relaxed);
     OBSERVED.clear();
+}
+
+fn forget_streamline() {
+    RESERVED_EACH.store(0, Relaxed);
+    pause_streamline();
 }
 
 /// Counts are generated frames. Streamline's observations include the real
@@ -2298,9 +2325,15 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     said
 }
 
-/// Streamline's frame generation off, its resources kept.
-fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+/// A paused frame keeps DLSS-G selected. Switching generators or disabling
+/// generation ends its ownership, even if the last frame was paused.
+fn retain_when_off(next: Option<Generator>) -> bool {
+    next == Some(Generator::Dlss)
+}
+
+/// Leave DLSS-G and ask Streamline to release its resources.
+fn streamline_off(next: Option<Generator>) {
+    crate::streamline::dlssg(false, 1, retain_when_off(next));
     forget_streamline();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2383,7 +2416,9 @@ fn streamline_frame(
     debug_assert_ne!(count, 0);
     let changed = count != SL_EACH.load(Relaxed);
     if changed {
-        forget_streamline();
+        // A multiplier change can land while paused. Keep the last healthy
+        // reserve until the SDK reports the new count or generation stops.
+        pause_streamline();
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
@@ -2410,7 +2445,7 @@ fn streamline_frame(
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
-        forget_streamline();
+        pause_streamline();
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
@@ -2419,8 +2454,12 @@ fn streamline_frame(
                     ?side_before, "DLSS-G diagnostic: pause (sent, completed, retiring, lists before frame)");
             }
         }
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(false, count, retain_when_off(Some(Generator::Dlss)));
         false
+    };
+    let failed = |earlier: &mut Option<View>, reason| {
+        RESERVED_EACH.store(0, Relaxed);
+        off(earlier, &FAILED[Generator::Dlss.index()], reason)
     };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
@@ -2436,7 +2475,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "no_reflex");
+        return failed(&mut earlier, "no_reflex");
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
@@ -2479,13 +2518,13 @@ fn streamline_frame(
     let constants_ok = crate::streamline::set_constants(frame, &constants);
     let constants_us = elapsed_us(constants_started);
     if !constants_ok {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
+        return failed(&mut earlier, "set_constants");
     }
     let side_started = mark();
     if side.is_none() {
         *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
+    let Some(p) = side.as_mut() else { return failed(&mut earlier, "presenting_new") };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -2525,7 +2564,7 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, crate::planes::Layer::Scene);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
@@ -2552,16 +2591,8 @@ fn streamline_frame(
                     // After the first warp explicitly write a zero field on
                     // still frames. Never recycle the preceding rotation.
                     if path == Some(crate::framewarp::WarpPath::RotationField) && (target.is_some() || field.is_some()) {
-                        // Keep the old identity alive across replacement so its
-                        // address cannot be recycled by the new allocation.
-                        let old = field.as_ref().map(|f| f.texture.clone());
                         match crate::framewarp::field::Field::ensure(&mut field, &host.device, window) {
                             Ok(()) => {
-                                crate::framewarp::tag_new(old.as_ref(), field.as_ref().map(|f| &f.texture), |texture| {
-                                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                                    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, texture);
-                                });
-                                drop(old);
                                 field_recorded = field.as_ref().is_some_and(|f| {
                                     f.record(list, &view, &target.unwrap_or(view), constants.mvec_scale)
                                 });
@@ -2639,7 +2670,7 @@ fn streamline_frame(
     }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+        return failed(&mut earlier, "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
@@ -2647,12 +2678,14 @@ fn streamline_frame(
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested, grace| {
-        forget_streamline();
+        pause_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
         if let Some(actual) = result {
             SL_EACH.store(actual, Relaxed);
             GENERATED_EACH.store(actual, Relaxed);
+        } else {
+            RESERVED_EACH.store(0, Relaxed);
         }
         // Only allow estimated presentations after a successful off call.
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
@@ -2677,8 +2710,8 @@ fn streamline_frame(
         );
         rearmed
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
-            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+        let Some(active) = crate::streamline::dlssg(true, count, true) else {
+            return failed(&mut earlier, "dlssg_on_failed");
         };
         active
     };
@@ -2858,8 +2891,9 @@ pub(crate) fn before_resize() {
     }
     *held(&SL_WARPED) = None;
     *held(&SL_EARLIER) = None;
-    // Every generator's, XeSS included: none has shown a frame at this size.
-    forget_streamline();
+    // Clear observed rates for all generators, including XeSS, while keeping
+    // the last healthy reserve across the resize.
+    pause_streamline();
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
@@ -2955,6 +2989,14 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_pausing_dlss_keeps_streamline_resources() {
+        use super::{Generator, retain_when_off};
+        assert!(retain_when_off(Some(Generator::Dlss)));
+        assert!(!retain_when_off(Some(Generator::Fsr)));
+        assert!(!retain_when_off(None));
+    }
+
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
 
     #[test]
@@ -3378,16 +3420,40 @@ mod tests {
         }
     }
 
-    /// The only test here that writes the shared observation.
+    #[test]
+    fn dlssg_failed_query_or_bad_status_releases_reserve() {
+        for active in 1..=3 {
+            assert_eq!(super::streamline_reserve(active, Some((0, 1, 3))), active);
+            assert_eq!(super::streamline_reserve(active, None), 0);
+            assert_eq!(super::streamline_reserve(active, Some((2, 4, 3))), 0);
+        }
+    }
+
+    // Serialize the two tests that write the shared observation and reserve.
+    static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn streamline_reserve_survives_a_pause() {
+        let _guard = STREAMLINE_TEST.lock().unwrap();
+        super::note_streamline(1, true, Some((0, 2, 1)));
+        for _ in 0..2 {
+            super::pause_streamline();
+            assert_eq!(super::reserved_generated_each(), 1);
+            assert_eq!(super::live().running, None);
+        }
+        super::forget_streamline();
+        assert_eq!(super::reserved_generated_each(), 0);
+    }
+
     #[test]
     fn f10_sees_generation_only_while_streamline_shows_generated_frames() {
-        use super::{Backend, GENERATED_EACH, OBSERVED, Relaxed, before_resize, forget_streamline, note_streamline};
+        use super::{Backend, OBSERVED, before_resize, forget_streamline, note_streamline, pause_streamline};
+        let _guard = STREAMLINE_TEST.lock().unwrap();
         let running = || super::live().running;
         let generate = || note_streamline(3, true, Some((0, 4, 3)));
-        // 4x is asked for throughout, as it is during a pause.
-        GENERATED_EACH.store(3, Relaxed);
-        assert_eq!(running(), None, "asked for is not generating");
+        assert_eq!(running(), None, "no present observed yet");
         generate();
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), Some((Backend::Dlss, 4)));
         // A late count never passes the rate asked for.
         note_streamline(1, true, Some((0, 4, 3)));
@@ -3395,22 +3461,28 @@ mod tests {
 
         // A failed or single present, an error, no reading, and a reading
         // across a pause or a camera cut.
-        for (continuous, state) in [
-            (true, Some((0, 1, 3))), (true, Some((0, 0, 3))), (true, Some((2, 4, 3))), (true, None), (false, Some((0, 4, 3))),
+        for (continuous, state, reserved) in [
+            (true, Some((0, 1, 3)), 3),
+            (true, Some((0, 0, 3)), 3),
+            (true, Some((2, 4, 3)), 0),
+            (true, None, 0),
+            (false, Some((0, 4, 3)), 3),
         ] {
             generate();
             note_streamline(3, continuous, state);
             assert_eq!(running(), None, "{continuous} {state:?}");
+            assert_eq!(super::reserved_generated_each(), reserved, "{continuous} {state:?}");
         }
         generate();
-        forget_streamline();
+        pause_streamline();
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), None, "paused for a frame without inputs");
         for backend in Backend::ALL {
             OBSERVED.shown(backend, 2);
             before_resize();
             assert_eq!(running(), None, "{backend:?} across a resize");
         }
-        GENERATED_EACH.store(0, Relaxed);
+        forget_streamline();
     }
 
     #[test]

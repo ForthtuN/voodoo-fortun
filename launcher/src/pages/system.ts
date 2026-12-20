@@ -367,7 +367,7 @@ async function refreshPcChecks(coreChanged = false): Promise<void> {
       await refreshPcChecks()
     }
     if (state.tab === 'System') views.renderPane()
-    else if (state.boot?.platform?.runnerChoices.length) views.updateChrome()
+    else views.updateChrome()
     updateSetupBadge()
   }
 }

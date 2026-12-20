@@ -206,9 +206,29 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
   views.refreshSettingsViewPreservingFocus()
 }
 
+// The saved values the console row's Pro replaced, given back once when the row leaves Pro.
+// Only keys still at their Pro value use them.
+let beforePro: { profile: string; dataDir: string; settings: Values } | undefined
+
 export function applyConsoleProfile(id: string): void {
   if (!['series-s', 'series-x', 'ps5-pro'].includes(id)) return
-  applyWithUndo(consoleProfileEdit(id), t('Console profile'))
+  if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
+  const edit = consoleProfileEdit(id)
+  const entering = id === 'ps5-pro' && activeConsoleProfile() !== 'ps5-pro'
+  const replaced = entering ? presetUndo(edit).settings : undefined
+  const { activeProfile, paths: { dataDir } } = state.config
+  if (id !== 'ps5-pro' && beforePro?.profile === activeProfile && beforePro.dataDir === dataDir) {
+    // Only keys still at their Pro value are in the edit; edits made under Pro stay.
+    for (const key of Object.keys(edit.settings)) {
+      const value = beforePro.settings[key]
+      if (value && value !== 'default') edit.settings[key] = value
+    }
+    // Once: no control returns to Pro after the row leaves it, so later values would be stale.
+    beforePro = undefined
+  }
+  applyWithUndo(edit, t('Console profile'))
+  // After the edit, which may have forked the Default profile.
+  if (replaced) beforePro = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, settings: replaced }
 }
 
 export function applyGraphicsPreset(id: string): void {

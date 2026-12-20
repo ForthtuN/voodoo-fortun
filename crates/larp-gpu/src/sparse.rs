@@ -295,6 +295,31 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// A non-empty byte width rounded up to whole chunks, or `None` where that
+/// passes `u64::MAX` (`next_multiple_of` would wrap in release builds).
+fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
+    if chunk == 0 {
+        return None;
+    }
+    let size = size.max(1);
+    match size % chunk {
+        0 => Some(size),
+        rest => size.checked_add(chunk - rest),
+    }
+}
+
+/// The first and last chunk a byte span touches, clamped to the buffer. A
+/// zero-length use still holds the byte at `at`; an end past `u64::MAX`
+/// saturates and covers the rest of the buffer instead of wrapping back to
+/// an earlier chunk.
+fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if chunk == 0 || at >= width {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -305,7 +330,7 @@ impl Sparse {
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
-        let width = size.max(1).next_multiple_of(chunk);
+        let width = round_up_to_chunk(size, chunk)?;
         if width / chunk > u64::from(u32::MAX) {
             return None;
         }
@@ -355,11 +380,7 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -801,5 +822,36 @@ mod tests {
                 TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::{round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn widths_round_up_to_whole_chunks_without_overflow() {
+        assert_eq!(round_up_to_chunk(0, 4), Some(4));
+        assert_eq!(round_up_to_chunk(4, 4), Some(4));
+        assert_eq!(round_up_to_chunk(5, 4), Some(8));
+        assert_eq!(round_up_to_chunk(u64::MAX, 4), None);
+        assert_eq!(round_up_to_chunk(1, 0), None);
+    }
+
+    #[test]
+    fn spans_hold_one_byte_when_empty_and_stop_at_the_buffer_end() {
+        assert_eq!(span_chunks(16, 4, 3, 0), Some((0, 0)));
+        assert_eq!(span_chunks(16, 4, 3, 2), Some((0, 1)));
+        assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
+        assert_eq!(span_chunks(16, 4, 16, 1), None);
+        // A zero-length use at the last byte still holds that byte's chunk.
+        assert_eq!(span_chunks(16, 4, 15, 0), Some((3, 3)));
+        assert_eq!(span_chunks(17, 4, 16, 0), Some((4, 4)));
+    }
+
+    #[test]
+    fn a_span_whose_end_overflows_covers_the_rest_of_the_buffer() {
+        assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
+        assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
     }
 }

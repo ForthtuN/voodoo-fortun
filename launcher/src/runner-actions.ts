@@ -3,6 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { checkSetup, importLauncherSettings, installCompiler } from './api/platform'
 import { backendText } from './backend-text'
 import { confirmAction } from './confirm'
+import { dropdownTarget, syncDropdowns } from './dropdown'
 import { setLanguage, t } from './i18n'
 import { setNotice } from './feedback'
 import { flushPendingWrites, syncSettingsCounts } from './pages/settings'
@@ -27,6 +28,7 @@ function restoreRunnerField(key: string): void {
   if (!field || !options) return
   field.value = pinKeys.includes(key as Pin) ? options.pins[key as Pin] ?? ''
     : key === 'runner' ? options.runner : options[key as RunnerPath]
+  syncDropdowns(field)
 }
 
 export function editRunner(key: string, value: string): Promise<void> {
@@ -97,9 +99,9 @@ async function commitRunner(key: string, value: string): Promise<void> {
     if (!path) restoreRunnerField(key)
     if (saved && path && field) field.title = value || field.getAttribute('placeholder') || ''
     if (saved && key === 'runner' && (state.tab === 'Play' || state.tab === 'System')) {
-      const focused = document.activeElement === field
+      const focused = document.activeElement === dropdownTarget(field)
       views.renderPane()
-      if (focused && document.activeElement === document.body) document.getElementById('runner-runner')?.focus({ preventScroll: true })
+      if (focused && document.activeElement === document.body) dropdownTarget(document.getElementById('runner-runner'))?.focus({ preventScroll: true })
     } else if (state.tab === 'Settings' && pin) {
       if (state.search || state.changedOnly) views.refreshSettingsViewPreservingFocus()
       else syncSettingsCounts()

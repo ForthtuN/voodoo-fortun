@@ -135,3 +135,19 @@ test('all launcher catalogs cover the native navigation and pairing messages', a
     }
   }
 })
+
+test('changing game folders rechecks both a missing file and its recovery without changing tabs', async () => {
+  const s = fixture()
+  s.tab = 'Settings'
+  s.flushPendingWrites = s.refreshBindings = s.drawSettingsTabContent = () => {}
+  s.bindingsRevision = 0
+  for (const [path, status] of [['incomplete', 'bad'], ['complete', 'ok']]) {
+    s.scanning = [{ id: 'gamefiles', status }]
+    assert.equal(await s.changePath('gameDir', path), true, String(s.error))
+    await tick()
+    assert.equal(s.setupChecks?.[0]?.status, status)
+    assert.equal(s.tab, 'Settings')
+  }
+  assert.equal(s.calls.filter(c => c === 'pc_checks').length, 2)
+  assert.ok(!s.calls.includes('runtime_status'))
+})

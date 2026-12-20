@@ -468,6 +468,46 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
 }
 
 #[test]
+fn frame_pacing_switches_live_and_reset_turns_it_back_on() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-pacing-menu-{}.ini", std::process::id()));
+    let contents = "[picture]\nframe_pacing = off\n; keep\n";
+    std::fs::write(&s.path, contents).unwrap();
+    s.file = file::File::parse(contents);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let i = s.opts.iter().position(|o| o.def.target == OptionTarget::FramePacing).unwrap();
+
+    assert_eq!(s.opts[i].when(false), When::Now);
+    assert_eq!(s.opts[i].written(), Some(0.0));
+    for (pick, text, on) in [(Some(1), "on", true), (Some(0), "off", false), (None, "default", true)] {
+        change(&mut s, i, pick);
+        assert_eq!(larp_gpu::frame::frame_pacing(), on, "{text}");
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(saved, contents.replace("off", text));
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn a_frame_pacing_variable_wins_over_the_file_and_locks_the_row() {
+    if !isolated(&[("LARP_FRAME_PACING", "0")]) { return }
+    let path = std::env::temp_dir().join(format!("larp-pacing-env-{}.ini", std::process::id()));
+    std::fs::write(&path, "[picture]\nframe_pacing = on\n").unwrap();
+    crate::settings::load(path.clone());
+    assert!(!larp_gpu::frame::frame_pacing());
+    let mut s = state().take().unwrap();
+    s.menu.open = true;
+    let item = Item::Option("frame_pacing");
+    select(&mut s, Tab::Graphics, item);
+    let v = s.menu.shown.as_ref().unwrap();
+    let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+    assert_eq!(row.control, Control::Fixed("Off".into()));
+    assert_eq!(row.tag.as_ref().unwrap().text, "Environment");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn neural_rendering_round_trips_launcher_and_f10_choices() {
     if !isolated(&[]) { return }
     use crate::settings::options;
@@ -475,34 +515,106 @@ fn neural_rendering_round_trips_launcher_and_f10_choices() {
 
     let mut s = open_menu();
     s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
-    let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\n; keep\n";
+    let launcher = "[picture]
+neural_rendering = off
+neural_rendering_scale = 75%
+neural_rendering_passes = 2x
+neural_rendering_style = standard
+neural_rendering_strength = 60%
+neural_rendering_detail = 50%
+neural_rendering_local_tone = 75%
+neural_rendering_skin_detail = 25%
+neural_rendering_auto_mask = off
+neural_rendering_preset = B
+; keep";
     std::fs::write(&s.path, launcher).unwrap();
     s.file = file::File::parse(launcher);
     s.opts = options(&s.path, &s.file);
     let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
     let on = find(OptionTarget::NeuralRendering);
     let scale = find(OptionTarget::NeuralRenderingScale);
-    for index in [on, scale] {
+    let passes = find(OptionTarget::NeuralRenderingPasses);
+    let style = find(OptionTarget::NeuralRenderingStyle);
+    let strength = find(OptionTarget::NeuralRenderingStrength);
+    let detail = find(OptionTarget::NeuralRenderingDetail);
+    let local_tone = find(OptionTarget::NeuralRenderingLocalTone);
+    let skin_detail = find(OptionTarget::NeuralRenderingSkinDetail);
+    let auto_mask = find(OptionTarget::NeuralRenderingAutoMask);
+    let preset = find(OptionTarget::NeuralRenderingPreset);
+    let all = [
+        on,
+        scale,
+        passes,
+        style,
+        strength,
+        detail,
+        local_tone,
+        skin_detail,
+        auto_mask,
+        preset,
+    ];
+    for index in all {
         let opt = &s.opts[index];
-
+        assert!(opt.def.env.is_none());
         assert_eq!(opt.when(false), When::Now);
         crate::settings::ours(opt.def, opt.written());
     }
     assert!(!nr::asked());
     assert_eq!(nr::scale(), 0.75);
+    assert_eq!(nr::passes(), 2);
+    assert_eq!(nr::style(), nr::STYLE_STANDARD);
+    assert_eq!(nr::strength(), 0.6);
+    assert_eq!(nr::detail(), 0.5);
+    assert_eq!(nr::local_tone(), 0.75);
+    assert_eq!(nr::skin_detail(), 0.25);
+    assert!(!nr::auto_mask());
+    assert_eq!(nr::preset(), nr::PRESET_B);
     change(&mut s, on, Some(1));
     change(&mut s, scale, Some(2));
+    change(&mut s, passes, Some(2));
+    change(&mut s, style, Some(2));
+    change(&mut s, strength, Some(3));
+    change(&mut s, detail, Some(3));
+    change(&mut s, local_tone, Some(2));
+    change(&mut s, skin_detail, Some(4));
+    change(&mut s, auto_mask, Some(1));
+    change(&mut s, preset, Some(1));
     assert!(nr::asked());
     assert_eq!(nr::scale(), 0.5);
+    assert_eq!(nr::passes(), 3);
+    assert_eq!(nr::style(), nr::STYLE_CINEMATIC);
+    assert_eq!(nr::strength(), 0.4);
+    assert_eq!(nr::detail(), 0.25);
+    assert_eq!(nr::local_tone(), 0.5);
+    assert_eq!(nr::skin_detail(), 0.75);
+    assert!(nr::auto_mask());
+    assert_eq!(nr::preset(), nr::PRESET_A);
     let saved = std::fs::read_to_string(&s.path).unwrap();
     assert!(saved.contains("; keep"));
     let reread = options(&s.path, &file::File::parse(&saved));
     assert_eq!(reread[on].written(), Some(1.0));
     assert_eq!(reread[scale].written(), Some(0.5));
-    change(&mut s, on, None);
-    change(&mut s, scale, None);
+    assert_eq!(reread[passes].written(), Some(3.0));
+    assert_eq!(reread[style].written(), Some(2.0));
+    assert_eq!(reread[strength].written(), Some(0.4));
+    assert_eq!(reread[detail].written(), Some(0.25));
+    assert_eq!(reread[local_tone].written(), Some(0.5));
+    assert_eq!(reread[skin_detail].written(), Some(0.75));
+    assert_eq!(reread[auto_mask].written(), Some(1.0));
+    assert_eq!(reread[preset].written(), Some(1.0));
+    for index in all {
+        change(&mut s, index, None);
+    }
     assert!(!nr::asked());
     assert_eq!(nr::scale(), 1.0);
+    assert_eq!(nr::passes(), 1);
+    assert_eq!(nr::style(), nr::STYLE_NATURAL);
+    assert_eq!(nr::strength(), 1.0);
+    assert_eq!(nr::detail(), 1.0);
+    assert_eq!(nr::local_tone(), 0.0);
+    assert_eq!(nr::skin_detail(), -1.0);
+    assert!(nr::auto_mask());
+    assert_eq!(nr::preset(), nr::PRESET_AUTO);
     std::fs::remove_file(s.path).unwrap();
 }
 
@@ -598,6 +710,39 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
         assert!(s.menu.pending.is_none());
         assert_eq!(option(&s, "hdr").unwrap().wanted, None);
     }
+}
+
+#[test]
+fn color_filter_changes_live_and_saves_percent_choices() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-color-filter-menu-{}.ini", std::process::id()));
+    let text = "[picture]\ncolor_filter = default\n; keep\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let index = s.opts.iter().position(|o| o.def.key == "color_filter").unwrap();
+    s.opts[index].env = None;
+    s.opts[index].running = None;
+
+    let item = Item::Option("color_filter");
+    select(&mut s, Tab::Graphics, item);
+    assert!(s.menu.items.contains(&Some(item)));
+    for expected in [25, 50, 75, 100] {
+        assert!(act(&mut s, Action::Step(1), Instant::now()));
+        assert_eq!(larp_gpu::color_filter::reduction_percent(), expected);
+        assert!(act(&mut s, Action::Release, Instant::now()));
+        assert_eq!(larp_gpu::color_filter::reduction_percent(), expected);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread[index].written(), Some(f64::from(expected)));
+    }
+
+    assert!(act(&mut s, Action::Reset, Instant::now()));
+    assert_eq!(larp_gpu::color_filter::reduction_percent(), 0);
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("color_filter = default"));
+    std::fs::remove_file(s.path).unwrap();
 }
 
 #[test]

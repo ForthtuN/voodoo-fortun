@@ -400,6 +400,11 @@ test('only a matching run narrows the range and reports pressure', () => {
     peakUsedMb: 6144, medianBudgetMb: 6900, maxPressureLevel: 1, overTargetSamples: 1, totalSamples: 100 }
   assert.match(bar(), /About 5\.4-5\.7 GB of ~6\.7 GB/)
   assert.match(bar(), /Last run: 6\.0 GB peak of 6\.7 GB \(no memory slowdowns\)/)
+  delete app.vramObserved.neuralRenderingPasses
+  assert.match(bar(), /Last run/)
+  app.values.neural_rendering_passes = '2x'
+  assert.doesNotMatch(bar(), /Last run/)
+  delete app.values.neural_rendering_passes
   app.vramObserved.overTargetSamples++
   assert.match(bar(), /memory pressure seen/)
   app.vramObserved.overTargetSamples = 0
@@ -449,6 +454,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
     const values = { ...app.values }
     const calls = []
     Object.assign(app, {
+      dropdownTarget: field => field,
       boot: {}, settingsRequest: 7, settingsLoaded: false,
       updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
       flushPendingWrites: async () => { calls.push('flush') },
@@ -479,6 +485,18 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
     [3840, 2160, '2560x1440', '3840x2160'],
     [3440, 1440, '2560x1440', '3440x1440'],
     [2880, 1800, '1920x1200', '2560x1600'],
+    [5120, 2160, '2560x1440', '3840x2160'],
+    [5120, 1440, '2560x1440', '3440x1440'],
+    [3840, 1600, '2560x1440', '3440x1440'],
+    [3840, 1080, '1920x1080', '1920x1080'],
+    [2880, 1920, '2560x1440', '2560x1600'],
+    [2560, 1080, '1920x1080', '1920x1080'],
+    [2160, 1440, '1920x1200', '1920x1200'],
+    [1600, 1200, '1280x800', '1280x800'],
+    [1600, 900, '1280x720', '1280x720'],
+    [1440, 1080, '1280x800', '1280x800'],
+    [1440, 900, '1280x800', '1280x800'],
+    [1280, 960, '1280x800', '1280x800'],
     [1366, 768, '1280x720', '1280x720'],
     [1024, 600, '1280x720', '1280x720'],
   ]) {

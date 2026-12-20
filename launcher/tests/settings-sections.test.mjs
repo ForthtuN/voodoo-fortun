@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import * as controls from '../src/controls.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
@@ -37,6 +38,73 @@ function runHandlers(context, ...names) {
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
 }
 
+test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
+  const native = title.split('key: "resolution"')[1].split('when: When::')[0]
+  const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])
+  assert.equal(sizes.length, 24)
+  assert.deepEqual(controls.resolutionChoices(new Map()), sizes)
+  const definitions = new Map([['resolution', { choices: ['1920x1080'] }]])
+  assert.deepEqual(controls.resolutionChoices(definitions), ['1920x1080'])
+  const groups = controls.resolutionGroups(sizes)
+  assert.deepEqual(groups.map(group => group.aspect), controls.aspectRatios)
+  assert.deepEqual(groups.map(group => group.sizes.length), [6, 7, 4, 2, 2, 3])
+  assert.equal(controls.aspectGroup(1366, 768), '16:9')
+  assert.equal(controls.aspectGroup(1920, 1920), undefined)
+  assert.equal(controls.aspectGroup(0, 0), undefined)
+})
+
+test('Aspect edits persist only resolution, keep the toggle and update grouped choices and hints', () => {
+  const launch = { console: 'series-x', resolution: 'default', ultrawide: true }
+  const saves = []
+  const app = {
+    ...controls, config: { launch }, hardware: { displayWidth: 3440, displayHeight: 1440 },
+    definitions: new Map(), settingValue: () => 'default', isNvidiaGpu: () => true,
+    t, tx: t, esc: String, formatChoiceLabel: String, HTMLInputElement: class {},
+    saveConfig: async () => saves.push({ ...launch }), refreshSettingsViewPreservingFocus() {},
+  }
+  runHandlers(app, 'handleLaunchInput', 'setLaunchOptionValue', 'getFieldDimState', 'renderAspectRatioRow',
+    'renderResolutionSelectHtml', 'defaultResolutionLabel', 'resolutionHints', 'resolutionOptions')
+  const change = (value, key = 'aspectRatio') => app.handleLaunchInput({ reportValidity: () => true, value }, key)
+  const select = () => app.renderResolutionSelectHtml('size')
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
+  assert.match(select(), /<optgroup label="21:9">/)
+  assert.equal(select().match(/<option /g).length, 25)
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  change('16:9')
+  assert.deepEqual(saves[0], { console: 'series-x', resolution: '2560x1440', ultrawide: true })
+  assert.equal(app.getFieldDimState('ultrawide').disabled, true)
+  assert.match(app.renderAspectRatioRow(), /value="16:9" selected/)
+  assert.doesNotMatch(select(), /optgroup|3440x1440|default/)
+  assert.equal(select().match(/<option /g).length, 6)
+  change('3840x2160', 'resolution')
+  assert.match(app.resolutionHints(launch.resolution), /Black bars: 16:9 picture on a 21:9 display.*Larger than display/)
+  change('16:9')
+  assert.equal(launch.resolution, '3840x2160')
+  change('21:9')
+  assert.equal(launch.resolution, '3440x1440')
+  assert.equal(app.resolutionHints(launch.resolution), '')
+  change('1280x720', 'resolution')
+  change('32:9')
+  assert.equal(launch.resolution, '3840x1080')
+  change('default')
+  assert.equal(launch.resolution, 'default')
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  assert.equal(app.resolutionHints(launch.resolution), '')
+  app.hardware = { displayWidth: 2560, displayHeight: 1080 }
+  launch.ultrawide = false
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(16:9\)/)
+  assert.match(select(), /Auto \(1920x1080\)/)
+  assert.match(app.resolutionHints('default'), /Black bars: 16:9 picture on a 21:9 display/)
+  launch.ultrawide = true
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
+  assert.equal(app.resolutionHints('default'), '')
+  app.hardware = undefined
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto<\/option>/)
+  change('3:2')
+  assert.equal(launch.resolution, '2880x1920')
+  assert.equal(app.resolutionHints(launch.resolution), '')
+})
+
 test('Arabic VRAM ranges isolate both ends together while each value stays isolated', async () => {
   globalThis.document = { documentElement: {} }
   const key = 'About {0}-{1} GB of ~{2} GB'
@@ -68,7 +136,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
-    'rememberWindowState', 'desktopShortcut',
+    'rememberWindowState', 'desktopShortcut', 'aspectRatio',
   ]
   const keys = sections.flatMap(s => s.keys)
   assert.equal(keys.length, new Set(keys).size)
@@ -96,6 +164,16 @@ test('Graphics offers all three console profiles and F10 retains the live rain o
   assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 
+test('Display shows the live frame pacing switch directly below the frame rate limit', () => {
+  const { keys } = settingsSections(definitions).find(s => s.id === 'display')
+  assert.equal(keys[keys.indexOf('frame_rate') + 1], 'frame_pacing')
+  assert.equal(regular.find(m => m[1] === 'frame_pacing')[3], 'Now')
+  assert.ok(!startOnly.has('frame_pacing'))
+  // The shared picker turns this off/on pair into a switch that reads On by default.
+  assert.match(title, /Target::FramePacing => Some\("on"\)/)
+  assert.equal(segmentedTitleControls.frame_pacing, undefined)
+})
+
 const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']
 
 test('Controller lists each live stick setting exactly once after DualSense', () => {
@@ -119,9 +197,9 @@ test('both curve controls select Linear for missing and explicit linear values',
   }
 })
 
-test('percentage sliders round-trip all runtime choices, including irregular steps and 100% defaults', () => {
+test('percentage sliders round-trip runtime choices and respect custom defaults', () => {
   assert.deepEqual([...percentageKeys].sort(), [
-    'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
+    'color_filter', 'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
   ])
   for (const key of percentageKeys) {
     const name = title.split('key: "' + key + '"')[1].match(/choices: (\w+)/)[1]
@@ -139,10 +217,12 @@ test('percentage sliders round-trip all runtime choices, including irregular ste
       assert.equal(slider.isDefault, false)
       assert.equal(slider.max, choices.length - 1)
     }
-    const auto = percentageSlider(choices, 'default')
-    assert.equal(auto.text, '100%')
+    const fallback = key === 'color_filter' ? '0%' : undefined
+    const auto = percentageSlider(choices, 'default', fallback)
+    const defaultValue = fallback ?? '100%'
+    assert.equal(auto.text, defaultValue)
     assert.equal(auto.isDefault, true)
-    assert.equal(auto.index, choices.indexOf('100%'))
+    assert.equal(auto.index, choices.indexOf(defaultValue))
   }
 })
 
@@ -160,16 +240,19 @@ test('search combines translated and source hints, keys, raw settings, and safel
   await setLanguage('en', null)
 })
 
-test('both DLSS 5 spellings find neural rendering and its resolution in every language', async () => {
+test('both DLSS 5 spellings find every neural rendering control in every language', async () => {
   globalThis.document = { documentElement: {} }
   const scale = { label: 'Neural Rendering resolution' }
+  const keys = regular.map(m => m[1]).filter(key => key.startsWith('neural_rendering'))
+  assert.equal(keys.length, 10)
+  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-10), keys)
   try {
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue
       await setLanguage(language, null)
       assert.doesNotMatch(t('Neural Rendering'), /DLSS 5/, language)
       for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
-        for (const key of ['neural_rendering', 'neural_rendering_scale']) {
+        for (const key of keys) {
           assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
         }
       }
@@ -687,6 +770,7 @@ test('sliders keep pointer capture during input and restore focus when dependent
     let current = initial
     const host = { contains: node => node === current, replaceChildren() { current = slider() } }
     const s = {
+      closeDropdown() {}, syncDropdowns() {}, dropdownTarget: field => field,
       tab: 'Settings', changedOnly: true, CSS: { escape: String }, HTMLElement: Object,
       document: { querySelector: () => current, activeElement: initial },
       el: id => id === current.id ? current : null, settingValue: () => 'default',

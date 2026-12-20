@@ -1283,10 +1283,25 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
 /// Checkpoint a short startup even if the next sweep or normal exit
 /// never happens. The progress thread never waits for disk I/O.
 pub(super) fn startup_drained() {
-    if metadata_pending() {
+    // Even an unchanged, fully warm manifest needs a post-drain checkpoint.
+    let checkpoint = super::manifest::mode() != super::manifest::Mode::Off
+        && crate::cache_gc::startup_drained();
+    if checkpoint || metadata_pending() {
         request_save();
     }
     report_cache_reuse("startup");
+}
+
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0 && super::make::making_now() == 0
+        && !super::make::bulk_building() && COUNTS.queue.load(Acquire) == 0
+        && write_failures() == 0 && !super::manifest::waiting()
+}
+
+pub(super) fn gc_removed(key: &[u8; 16]) {
+    if let Some(index) = DISK_INDEX.get() {
+        index.remove(key);
+    }
 }
 
 fn request_save() {

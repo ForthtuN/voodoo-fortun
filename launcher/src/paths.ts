@@ -194,6 +194,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       }
     }
     if (reloadBindings) await refreshBindings()
+    if (key === 'gameDir') void refreshPcChecks(true)
     if (key === 'larpExe') {
       if (state.runtimeAuto?.active) void state.runtimeAuto.stop()
       if (state.coreMismatch) updateCoreMismatch(null)

@@ -53,6 +53,14 @@ impl SizeCache {
         self.entries.retain(|bound| Some(bound.frame) == keep_frame);
     }
 
+    // Present can advance between binding and dispatch. Keep all sizes
+    // stamped with the newest fresh frame, never an older scene's sizes.
+    fn camera_cut(&mut self, now: u64, limit: u64) -> Option<u64> {
+        let newest = self.entries.iter().map(|b| b.frame).max().filter(|&frame| frame >= now.saturating_sub(limit));
+        self.reset(newest);
+        newest
+    }
+
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
         self.entries.iter().find(|b| b.size == render).cloned()
     }
@@ -66,6 +74,15 @@ static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
 pub(super) fn reset(keep_frame: Option<u64>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+}
+
+/// Unlike a target rebuild, a dispatch reset follows the current scene's
+/// bindings. Keep hit distance and camera data recorded with them or later.
+pub(crate) fn camera_cut(now: u64) {
+    let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).camera_cut(now, super::fresh_frames());
+    let stale = |frame: u64| kept.is_none_or(|first| frame < first);
+    let _ = super::HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
+    let _ = super::VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
 }
 
 pub(crate) fn latest() -> Option<Bound> {
@@ -414,6 +431,22 @@ mod tests {
         assert!(cache.latest_for(main).is_none());
         assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
         cache.reset(None);
+        assert!(cache.latest().is_none());
+    }
+
+    #[test]
+    fn cut_keeps_all_newest_sizes_across_present_but_never_extends_freshness() {
+        let mut cache = SizeCache::default();
+        assert_eq!(cache.camera_cut(10, 4), None);
+        for (frame, width) in [(11, 900), (12, 1920), (12, 1280)] {
+            cache.record(Bound { frame, size: [width, 720], slots: smallvec::smallvec![1] });
+        }
+        assert_eq!(cache.camera_cut(13, 4), Some(12));
+        assert!(cache.latest_for([900, 720]).is_none());
+        assert!(cache.latest_for([1920, 720]).is_some());
+        assert!(cache.latest_for([1280, 720]).is_some());
+        assert_eq!(cache.camera_cut(16, 4), Some(12));
+        assert_eq!(cache.camera_cut(17, 4), None);
         assert!(cache.latest().is_none());
     }
 

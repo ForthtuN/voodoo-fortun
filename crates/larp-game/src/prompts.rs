@@ -951,8 +951,13 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
     let keyboard = alternate_platform(Some(Style::KeyCaps));
     for source in FOOT_SOURCES {
         let icon = PAD_ICONS[usize::from(source)];
-        let shown = if key_icons & (1 << icon) != 0 { icon } else { number };
-        classes.push(icon_class(keyboard, shown));
+        // The destination's literal key may now press a different button.
+        // If the source sprite couldn't be copied, keep the destination's pad picture.
+        classes.push(if key_icons & (1 << icon) != 0 {
+            icon_class(keyboard, icon)
+        } else {
+            classes[0].clone()
+        });
     }
     // Exit already has the last on-foot look (Y).
     let driving = |icon| {
@@ -1284,6 +1289,40 @@ mod tests {
         assert_eq!(partial.marker(5), 1); // B still works despite the collision
         assert_eq!(layout(7).foot_label(7), Some(5)); // R once the cycle is complete
         assert_eq!(KeyCapLayout::default().marker(7), 1); // menu X stays literal
+    }
+
+    #[test]
+    fn missing_source_cap_keeps_the_destination_button_instead_of_a_stale_key() {
+        use super::{KeyCapLayout, Style, add_gameplay_caps, alternate_platform, icon_class};
+
+        // Standard routes LS (Ctrl) to B and B (R) to X. Menus keep literal B.
+        let standard = KeyCapLayout::foot(|source| match source {
+            6 => 10, 10 => 5, 5 => 7, 7 => 6, other => other,
+        });
+        let keyboard = alternate_platform(Some(Style::KeyCaps));
+        let selected = |layout: KeyCapLayout, button: u8, available| {
+            let number = super::PAD_ICONS[usize::from(button)];
+            let mut names = super::LOOKS.map(|style| icon_class(alternate_platform(style), number)).to_vec();
+            add_gameplay_caps(&mut names, number, available, 0);
+            names[layout.marker(button)].clone()
+        };
+
+        // A masked LS sprite cannot be copied into the keyboard movie.
+        let icons = known_icons();
+        let mut parts = parts(&icons);
+        let ls = icons.iter().position(|&(number, _)| number == 16).unwrap();
+        parts.sprites[ls].1[2] = mask(3, 1602);
+        let own = parts.movie();
+        let bound = [(PadControl::LeftStick, vec![0x11]), (PadControl::B, vec![b'R'])];
+        let keys = super::draw_key_caps(&own, &square, &|c| super::labels_for(Some(&bound), c)).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let (_, exported) = super::with_alternates(&keys, &looks, None).unwrap();
+        let available = exported[1].numbers;
+        assert_eq!(available & (1 << 16), 0);
+        assert_eq!(selected(standard, 5, available), icon_class(alternate_platform(None), 31));
+        assert_eq!(selected(standard, 7, available), icon_class(keyboard, 31));
+        assert_eq!(selected(standard, 5, u64::MAX), icon_class(keyboard, 16));
+        assert_eq!(selected(KeyCapLayout::default(), 5, available), icon_class(keyboard, 31));
     }
 
     #[test]

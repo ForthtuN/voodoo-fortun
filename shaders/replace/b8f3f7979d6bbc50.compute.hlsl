@@ -19,7 +19,7 @@
 // 0xf7c); a barrier (0xfbc); thread 0, if live, makes the counts of each class exclusive sums over the 16
 // waves (0xfe8-0x1024) and puts the group's first element of class c, the dword at element s6, byte 4 c of
 // table 1 +0x40, into dword 800 + c (0x1028-0x1048); a barrier (0x105c); then each live thread, per class c
-// of its mask, stores (y << 8) | x | (word << 16) in the four components of table 0 +0x780's typed buffer at
+// of its mask, stores the widened tile word in the four components of table 0 +0x780's typed buffer at
 // element (dword c of table 1 +0x20) + dword 800 + c + dword c * 32 + w + its count below (0x1060-0x110c).
 // The program writes memory there alone.
 //
@@ -285,13 +285,14 @@ void main(uint3 group_id : SV_GroupID)
 
     // 0x1060-0x110c: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
     // (stride 8; descriptor 0x1060, load 0x10b8), plus the group's, the wave's and the lane's; there the word
-    // (y << 8) | x | (word << 16), in the four components of table 0 +0x780's typed buffer.
+    // in all four components of table 0 +0x780's typed buffer. Only word & 1 passes the class
+    // test, so tile readers can restore that bit and use bit 16 for the high bit of y.
     if (live)
     {
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);
         RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-        uint value = (y << 8u) | x | (word << 16u);
+        uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x1108
         {

@@ -56,12 +56,18 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
         return if x { "3840x2160" } else { "1920x1080" };
     };
     let cap = if x { 3840 * 2400 } else { 2560 * 1440 };
+    // New presets are manual-only until their Auto budgets are verified.
+    const AUTO_SIZES: [&str; 11] = [
+        "3840x2400", "3840x2160", "3440x1440", "2560x1600", "2560x1440", "1920x1200",
+        "1920x1080", "1680x1050", "1664x936", "1280x800", "1280x720",
+    ];
     crate::settings::SETTINGS
         .iter()
         .find(|def| def.key == "resolution")
         .unwrap()
         .choices
         .iter()
+        .filter(|choice| AUTO_SIZES.contains(&choice.text))
         .filter_map(|choice| {
             let (w, h) = choice.text.split_once('x')?;
             let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
@@ -80,6 +86,18 @@ fn auto_resolution_respects_display_aspect_and_console_budget() {
         (Some((3840, 2160)), "2560x1440", "3840x2160"),
         (Some((3440, 1440)), "2560x1440", "3440x1440"),
         (Some((2880, 1800)), "1920x1200", "2560x1600"),
+        (Some((5120, 2160)), "2560x1440", "3840x2160"),
+        (Some((5120, 1440)), "2560x1440", "3440x1440"),
+        (Some((3840, 1600)), "2560x1440", "3440x1440"),
+        (Some((3840, 1080)), "1920x1080", "1920x1080"),
+        (Some((2880, 1920)), "2560x1440", "2560x1600"),
+        (Some((2560, 1080)), "1920x1080", "1920x1080"),
+        (Some((2160, 1440)), "1920x1200", "1920x1200"),
+        (Some((1600, 1200)), "1280x800", "1280x800"),
+        (Some((1600, 900)), "1280x720", "1280x720"),
+        (Some((1440, 1080)), "1280x800", "1280x800"),
+        (Some((1440, 900)), "1280x800", "1280x800"),
+        (Some((1280, 960)), "1280x800", "1280x800"),
         (Some((1366, 768)), "1280x720", "1280x720"),
         (Some((1024, 600)), "1280x720", "1280x720"),
     ] {

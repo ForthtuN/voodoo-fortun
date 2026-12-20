@@ -77,9 +77,21 @@ pub(crate) struct Settings {
     pub frame_warp: String,
     pub neural_rendering: String,
     pub neural_rendering_scale: String,
+    // Schema 1 observations written before pass stacking always used one pass.
+    #[serde(default = "single_pass")]
+    pub neural_rendering_passes: String,
     pub bvh_quality: String,
     pub vehicle_max_texture_quality: String,
     pub pro_detail: bool,
+}
+
+fn single_pass() -> String {
+    "1x".into()
+}
+
+/// An unknown adapter gets the same conservative limit as the 8 GiB tier.
+pub(crate) fn allows_neural_stacking(dedicated_bytes: u64) -> bool {
+    dedicated_bytes > 8 << 30
 }
 
 impl Settings {
@@ -99,6 +111,11 @@ impl Settings {
             frame_warp: get("frame_warp"),
             neural_rendering: get("neural_rendering"),
             neural_rendering_scale: get("neural_rendering_scale"),
+            neural_rendering_passes: match get("neural_rendering_passes").as_str() {
+                "2x" => "2x".into(),
+                "3x" => "3x".into(),
+                _ => single_pass(),
+            },
             pro_detail: console == "series-x" && bvh == "ultra" && vehicles == "ultra",
             bvh_quality: bvh,
             vehicle_max_texture_quality: vehicles,
@@ -158,6 +175,11 @@ impl Costs {
 }
 
 impl Model {
+    /// Use the existing resolution-dependent estimate for each isolated NGX feature.
+    pub(crate) fn neural_pass_mib(&self, work_pixels: f64) -> i64 {
+        self.neural_base + (self.neural_rate * (work_pixels / self.output_pixels)).round() as i64
+    }
+
     pub fn budget(&self, dedicated: i64, observed: i64, cap: u64) -> i64 {
         let reserve =
             (dedicated * self.reserve_percent / 100).clamp(self.reserve_min, self.reserve_max);
@@ -306,8 +328,18 @@ impl Model {
                 "75%" => 0.75,
                 _ => 1.0,
             };
-            c.neural = self.neural_base
-                + (self.neural_rate * (out / (self.output_pixels / 1e6)) * nr * nr).round() as i64;
+            let work = pixels * nr * nr;
+            let passes = match s.neural_rendering_passes.as_str() {
+                "2x" | "3x" if !allows_neural_stacking(adapter.dedicated_bytes) => 1,
+                "2x" => 2,
+                "3x" => 3,
+                _ => 1,
+            };
+            c.neural = self.neural_pass_mib(work) * passes;
+            if passes > 1 {
+                // Both extra passes share a single RGBA8 working surface.
+                c.neural += (work * 4.0 / 1048576.0).ceil() as i64;
+            }
         }
         // An imported DLSS preference resolves to Auto (FSR) at most 2x.
         let imported_dlss = !nvidia && s.frame_generator == "dlss";
@@ -347,6 +379,18 @@ mod tests {
             amd: !nvidia,
             ..Adapter::default()
         }
+    }
+
+    #[test]
+    fn legacy_observations_match_only_single_pass_settings() {
+        let settings = Settings::from_choices("series-s", "1920x1080", |_| "default".into());
+        let mut old = serde_json::to_value(&settings).unwrap();
+        old.as_object_mut().unwrap().remove("neuralRenderingPasses");
+        assert_eq!(serde_json::from_value::<Settings>(old).unwrap(), settings);
+        assert_eq!(settings.neural_rendering_passes, "1x");
+        assert!(!allows_neural_stacking(0));
+        assert!(!allows_neural_stacking(8 << 30));
+        assert!(allows_neural_stacking(10 << 30));
     }
 
     #[test]

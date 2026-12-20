@@ -101,7 +101,7 @@ fn is_reparse_point(attributes: u32) -> bool {
 }
 
 // symlink_metadata also sees dangling links, which must never count as free names.
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

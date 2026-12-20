@@ -308,6 +308,7 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX PRO 3000 Blackwell Laptop GPU', 'RTX PRO 4000 Blackwell SFF Edition', 'RTX PRO 4500 Blackwell',
     ' nvidia RTX pro  5000 Blackwell Generation Laptop GPU ', 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition',
     'RTX PRO 6000 Blackwell Max-Q Workstation Edition',
+    'NVIDIA RTX PRO 5000 48GB Blackwell', 'NVIDIA RTX PRO 5000 72GB Blackwell',
   ]) assert.equal(app.neuralRenderingGpu(name), true, name)
   for (const name of [
     'GeForce RTX 5000', 'RTX 5000', 'RTX 4000 SFF', 'GeForce RTX 5000 Ada', 'NVIDIA Quadro RTX 5000',
@@ -315,7 +316,8 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX A4500 Blackwell', 'RTX 5000 SFF Ada Generation', 'RTX 5000 AdaFake', 'RTX 5000 Ada GenerationX',
     'RTX 9000 Ada Generation', 'RTX PRO 6000', 'RTX PRO 6000 Ada Generation', 'RTX PRO 6000 BlackwellFake',
     'RTX PRO 6000 Blackwell Server Edition', 'RTX PRO 6000 Blackwell Workstation Edition Laptop GPU',
-    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell', '',
+    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell',
+    'RTX PRO 5000 72 GB Blackwell', 'RTX PRO 5000 96GB Blackwell', 'RTX PRO 4000 72GB Blackwell', '',
   ]) assert.equal(app.neuralRenderingGpu(name), false, name)
 })
 
@@ -537,4 +539,38 @@ test('a failed close flush keeps the window open, skips finish_close, and lets a
   // Second close after failure exits without getting stuck forever.
   await app.runAction('win-close')
   assert.equal(app.calls.at(-1), 'finish_close')
+})
+
+test('Neural Rendering live tuning controls expose passes, style, strength, detail and preset options', () => {
+  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
+  const dim = (gpu, saved = {}) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { runnerChoices: [] } }
+    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
+    return key => app.getFieldDimState(key).disabled
+  }
+  assert.deepEqual(segmentedTitleControls.neural_rendering_passes.map(o => o.value), ['default', '2x', '3x'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'standard', 'cinematic'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_strength.map(o => o.value), ['default', '80%', '60%', '40%', '20%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_detail.map(o => o.value), ['default', '75%', '50%', '25%', '0%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_local_tone.map(o => o.value), ['default', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_skin_detail.map(o => o.value), ['default', '0%', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_auto_mask.map(o => o.value), ['default', 'off'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_preset.map(o => o.value), ['default', 'A', 'B'])
+  for (const child of [
+    'neural_rendering_passes',
+    'neural_rendering_style',
+    'neural_rendering_strength',
+    'neural_rendering_detail',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_detail',
+    'neural_rendering_auto_mask',
+    'neural_rendering_preset',
+  ]) {
+    assert.equal(dim(amd, { upscaler: 'fsr', neural_rendering: 'on' })(child), true, child)
+    assert.equal(dim(rtx, { upscaler: 'dlss' })(child), true, child)
+    assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
+    assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
+  }
 })

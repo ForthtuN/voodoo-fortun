@@ -1,11 +1,55 @@
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use larp_game::manifest::find_title_manifest;
+use larp_hle::runtime::Title;
 
 use crate::{Console, Unimplemented};
 
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
+mod legacy;
+
+fn preserve_zero_title_data(data_root: &Path, title_id: u32) {
+    if let Err(error) = legacy::preserve(data_root, title_id) {
+        tracing::warn!("could not recover data from 00000000 to {title_id:08X}: {error:#}");
+    }
+}
+
+/// Offline preparation has no loaded image. Only ask it to identify the
+/// executable when the manifest cannot tell us which settings to read.
+pub(crate) fn load_title(
+    dir: &Path,
+    identify: impl FnOnce() -> Option<&'static larp_game::KnownBuild>,
+) -> Title {
+    let manifest = find_title_manifest(dir)
+        .and_then(|path| match fs::read_to_string(&path) {
+            Ok(text) => {
+                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    println!("manifest        {name} (fallback)");
+                }
+                Some(text)
+            }
+            Err(error) => {
+                tracing::warn!(?path, %error, "could not read title manifest");
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mut title = Title::from_manifest(&manifest);
+    if title.id == 0
+        && let Some(build) = identify().filter(|build| build.title_id != 0)
+    {
+        title.id = build.title_id;
+        tracing::warn!(
+            "manifest missing or has no TitleId; using known build title {:08X}",
+            title.id
+        );
+    }
+    title
+}
 
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
@@ -44,7 +88,8 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match larp_game::identify(&hash) {
+    let known = larp_game::identify(&hash);
+    match known {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -96,10 +141,10 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let title = load_title(title_dir, || known);
+    if title.id != 0 {
+        preserve_zero_title_data(&cfg.data_dir, title.id);
+    }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
@@ -331,6 +376,7 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
@@ -354,7 +400,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_main_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -648,5 +694,218 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const ID: u32 = 0x7952_987A;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("vodka-title-{}-{nonce}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, value: &str) {
+            let file = self.0.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, value).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.0.join(name)).unwrap()
+        }
+
+        fn legacy() -> Self {
+            let f = Self::new();
+            f.write("00000000/saves/user/slot", "progress");
+            f.write("00000000/storage/folder/file", "data");
+            f.write("00000000/settings.ini", "original");
+            f
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn config_precedes_text_fallback_regardless_of_case() {
+        let f = Fixture::new();
+        f.write("MicrosoftGame.Config.txt", "<Game><TitleId>1234</TitleId></Game>");
+        assert_eq!(load_title(&f.0, || None).id, 0x1234);
+        f.write("mICROSOFTgAME.Config", "<Game><TitleId>abcd</TitleId></Game>");
+        assert_eq!(load_title(&f.0, || panic!("valid ID needs no fallback")).id, 0xabcd);
+    }
+
+    #[test]
+    fn directory_is_not_a_manifest() {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("MicrosoftGame.config")).unwrap();
+        assert_eq!(find_title_manifest(&f.0), None);
+        f.write("MICROSOFTGAME.CONFIG.TXT", "<Game><TitleId>1234</TitleId></Game>");
+        assert_eq!(load_title(&f.0, || None).id, 0x1234);
+    }
+
+    #[test]
+    fn only_known_builds_supply_a_missing_id_and_keep_other_manifest_fields() {
+        let f = Fixture::new();
+        let known = || larp_game::identify(larp_game::KNOWN_BUILDS[0].blake3);
+        assert_eq!(load_title(&f.0, known).id, ID);
+        assert_eq!(load_title(&f.0, || larp_game::identify("unknown")).id, 0);
+        f.write("MicrosoftGame.config", "<Game><StoreId>abc</StoreId></Game>");
+        let title = load_title(&f.0, known);
+        assert_eq!(title.id, ID);
+        assert_eq!(title.store_id, "abc");
+    }
+
+    #[test]
+    fn empty_profile_recovers_saves_and_storage_but_keeps_launcher_settings() {
+        let f = Fixture::legacy();
+        fs::create_dir_all(f.0.join("7952987A/saves/user")).unwrap();
+        f.write("7952987A/settings.ini", "launcher");
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
+        assert_eq!(f.read("7952987A/storage/folder/file"), "data");
+        assert_eq!(f.read("7952987A/settings.ini"), "launcher");
+        assert_eq!(f.read("00000000/saves/user/slot"), "progress");
+        assert_eq!(f.read("00000000/storage/folder/file"), "data");
+        assert_eq!(f.read("00000000/settings.ini"), "original");
+    }
+
+    #[test]
+    fn missing_profile_recovers_settings_once() {
+        let f = Fixture::legacy();
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/settings.ini"), "original");
+        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
+        f.write("7952987A/saves/user/slot", "new progress");
+        f.write("00000000/saves/extra", "old");
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/user/slot"), "new progress");
+        assert!(!f.0.join("7952987A/saves/extra").exists());
+    }
+
+    #[test]
+    fn any_nested_destination_save_blocks_the_entire_recovery() {
+        let f = Fixture::legacy();
+        f.write("7952987A/saves/other/nested/data", "new");
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/other/nested/data"), "new");
+        for name in ["saves/user/slot", "storage", "settings.ini"] {
+            assert!(!f.0.join("7952987A").join(name).exists());
+        }
+    }
+
+    #[test]
+    fn populated_storage_is_never_merged() {
+        let f = Fixture::legacy();
+        f.write("7952987A/storage/other/file", "new");
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
+        assert_eq!(f.read("7952987A/storage/other/file"), "new");
+        assert!(!f.0.join("7952987A/storage/folder").exists());
+    }
+
+    #[test]
+    fn empty_legacy_saves_do_not_trigger_migration() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.0.join("00000000/saves/empty")).unwrap();
+        f.write("00000000/settings.ini", "legacy");
+        preserve_zero_title_data(&f.0, ID);
+        assert!(!f.0.join("7952987A").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_skips_links_in_both_trees() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::legacy();
+        f.write("outside/source", "unrelated");
+        f.write("00000000/saves/blocked/slot", "old");
+        fs::create_dir_all(f.0.join("7952987A/saves")).unwrap();
+        symlink(f.0.join("outside"), f.0.join("00000000/saves/link")).unwrap();
+        symlink(f.0.join("outside"), f.0.join("7952987A/saves/blocked")).unwrap();
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
+        assert!(!f.0.join("7952987A/saves/link").exists());
+        assert!(!f.0.join("outside/slot").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_save_leaves_no_placeholder_and_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::legacy();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(f.0.join("00000000/saves/user/slot"))
+            .unwrap();
+        preserve_zero_title_data(&f.0, ID);
+        assert!(!f.0.join("7952987A/saves/user/slot").exists());
+        assert!(!f.0.join("7952987A/settings.ini").exists());
+        drop(lock);
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
+    }
+
+    #[test]
+    fn recovery_remaps_zero_scid_containers_from_legacy_and_already_copied_trees() {
+        let f = Fixture::new();
+        f.write(
+            "00000000/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0001/v1/0",
+            "story-slot",
+        );
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(
+            f.read(
+                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001/v1/0"
+            ),
+            "story-slot"
+        );
+        assert!(
+            !f.0.join("7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000")
+                .exists()
+        );
+
+        let manual = Fixture::new();
+        manual.write(
+            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0002/v1/0",
+            "manual-copy",
+        );
+        preserve_zero_title_data(&manual.0, ID);
+        assert_eq!(
+            manual.read(
+                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0002/v1/0"
+            ),
+            "manual-copy"
+        );
+        // Never overwrite an already populated target SCID.
+        manual.write(
+            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0003/v1/0",
+            "extra",
+        );
+        preserve_zero_title_data(&manual.0, ID);
+        assert!(
+            !manual
+                .0
+                .join(
+                    "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0003/v1/0"
+                )
+                .exists()
+        );
     }
 }

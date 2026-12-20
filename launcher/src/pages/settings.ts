@@ -4,7 +4,7 @@ import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
 import { presetAdvice } from '../budget'
-import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
+import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
@@ -91,8 +91,13 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   refreshSettingsViewPreservingFocus()
 }
 
-function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
+function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
   if (!target.reportValidity()) return
+  if (key === 'aspectRatio') {
+    const size = resolutionForAspect(target.value, state.config.launch, resolutionChoices(state.definitions), state.hardware)
+    setLaunchOptionValue('resolution', size)
+    return
+  }
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
   if (target instanceof HTMLInputElement) {
@@ -233,7 +238,7 @@ export function revealSetting(key: string): void {
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (!cell || ['palette', 'version', 'desktopShortcut', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
+  if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.

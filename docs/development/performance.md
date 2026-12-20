@@ -10,6 +10,13 @@ Start with the actual regression and a decision criterion. Examples include a fr
 4. Report individual runs and medians with spread. Record the sample count and frame-time p50, p95, p99, maximum and gaps over the chosen thresholds per minute. If reporting 1% low FPS, state the formula. One convention is 1000 divided by the mean of the slowest 1% of frame intervals in milliseconds, rounding the interval count up.
 5. Distinguish base, presented and displayed frames. Keep dropped frames and excluded windows visible. A parenthesized overlay estimate does not establish physical scanout. Compare like measurements.
 
+Include [automatic frame pacing](../visual-regression.md#automatic-frame-pacing)
+for every VIrage pass. Report both sides' median and p95 absolute changes between
+consecutive frame times and the count, total pairs and percentage over 10 ms.
+Include the separate 10 to 30 second window for `city-cpu-night`. Investigate
+review flags alongside FPS and hitch rates. Calibrate hard limits only after
+repeated matched controls.
+
 ## Interpret carefully
 
 Line up timestamps across captures, including time zones and process age. A long interval in GPU wait can reflect missing submissions. CPU busy in a presentation trace can include elapsed time while descheduled. Host counters may overlap. Avoid adding them or diagnosing a cause from coincidence.

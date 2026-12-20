@@ -336,7 +336,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
         pool.drain_retired(finished, &mut dropped);
         pool.try_take(alloc_len)
     };
-    drop(dropped);
+    release_slabs(dropped);
 
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
@@ -414,6 +414,10 @@ unsafe fn zero_slice(data: *mut u8, len: usize) {
     }
 }
 
+fn release_slabs(slabs: Vec<Slab>) {
+    crate::host::release_each(slabs, |_| SLAB_SIZE);
+}
+
 /// Reclaims fence-completed retired slices and drops completely empty `4 MiB`
 /// slabs across both pools (called periodically from submission trim).
 pub(crate) fn reclaim() {
@@ -424,7 +428,7 @@ pub(crate) fn reclaim() {
             pool.drain_retired(finished, &mut dropped);
         }
     }
-    drop(dropped);
+    release_slabs(dropped);
 }
 
 #[cfg(test)]

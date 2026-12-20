@@ -62,6 +62,11 @@ impl Observed {
         self.0.store(0, Relaxed);
     }
 
+    /// The flip clock needs only the last present, never the F10 capability checks.
+    pub(crate) fn generating(&self) -> bool {
+        self.0.load(Relaxed) != 0
+    }
+
     pub(super) fn get(&self) -> Option<(Backend, u32)> {
         let seen = self.0.load(Relaxed);
         (seen != 0).then(|| (Backend::ALL[(seen >> 8) as usize], seen & 0xff))
@@ -348,13 +353,16 @@ mod tests {
         for backend in Backend::ALL {
             for rate in 2..=4 {
                 seen.shown(backend, rate);
+                assert!(seen.generating());
                 assert_eq!(seen.get(), Some((backend, rate)));
             }
             // One picture to each of the title's is no generation.
             seen.shown(backend, 1);
+            assert!(!seen.generating());
             assert_eq!(seen.get(), None);
             seen.shown(backend, 2);
             seen.clear();
+            assert!(!seen.generating());
             assert_eq!(seen.get(), None);
         }
 

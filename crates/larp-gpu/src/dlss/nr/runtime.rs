@@ -82,7 +82,12 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
             "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000",
             "BLACKWELL",
             tail @ ..,
-        ] if matches!(tail, [] | ["GENERATION"]) => Some(Card::Blackwell),
+        ]
+        | ["PRO", "5000", "48GB" | "72GB", "BLACKWELL", tail @ ..]
+            if matches!(tail, [] | ["GENERATION"]) =>
+        {
+            Some(Card::Blackwell)
+        }
         _ => None,
     }
 }
@@ -175,8 +180,8 @@ fn local(path: &Path) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6)
 }
 
-// Pin every checked component against rename and reparse changes until
-// NGX has finished using the search path, including delayed feature loads.
+// Keep the checked path pinned against rename for delayed NGX loads.
+// Only directory handles share writes. The model stays read-only.
 struct LocalCopy {
     _parents: Vec<File>,
     model: File,
@@ -194,26 +199,34 @@ fn check_component(
     Ok(())
 }
 
+fn check_handle(file: &File, directory: bool) -> Result<(), &'static str> {
+    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
+    check_component(metadata.file_attributes(), metadata.is_dir(), directory)
+}
+
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .share_mode(1)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
     if directory {
-        // Include FILE_LIST_DIRECTORY so the read-only share is enforced
-        // even for an ancestor whose attributes alone would need no share.
-        options.access_mode(0x81); // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+        // Replacing a sibling such as bindings.ini needs FILE_ADD_FILE on its
+        // parent. Keep FILE_LIST_DIRECTORY and deny delete sharing on the path.
+        options
+            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNVERIFIED),
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
-    check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
+    check_handle(&file, directory)?;
     Ok(Some(file))
 }
 
@@ -290,7 +303,7 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         parents.push(handle);
     }
     let path = dir.join(RUNTIME);
-    let Some(model) = open_component(&path, false)? else {
+    let Some(model) = open_pinned_model(&path, &parents)? else {
         return Ok(None);
     };
     if !same_location(&path, &resolved_path(&model)?) {
@@ -300,6 +313,18 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         _parents: parents,
         model,
     }))
+}
+
+fn open_pinned_model(path: &Path, parents: &[File]) -> Result<Option<File>, &'static str> {
+    let Some(model) = open_component(path, false)? else {
+        return Ok(None);
+    };
+    // Recheck the held directories for reparse points now that the open
+    // model keeps the path nonempty.
+    for parent in parents {
+        check_handle(parent, true)?;
+    }
+    Ok(Some(model))
 }
 
 fn verify_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
@@ -361,7 +386,7 @@ fn driver_version() -> Option<u32> {
     (status == 0 && version != 0).then_some(version)
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Capabilities {
     available: Option<i32>,
     needs_driver: Option<i32>,
@@ -372,12 +397,19 @@ impl Capabilities {
     fn needs_update(self) -> bool {
         self.needs_driver.is_some_and(|v| v != 0) || self.init_result == Some(OUT_OF_DATE)
     }
+
+    /// NGX reported nothing about feature 18: no availability, no driver
+    /// requirement and no init result.
+    fn silent(self) -> bool {
+        self.available.is_none() && self.needs_driver.is_none() && self.init_result.is_none()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     SignedNgx,
     OpenNrDirect,
+    SignedDirect,
 }
 
 fn select(
@@ -389,8 +421,17 @@ fn select(
     if driver.is_some_and(|v| v < MIN_DRIVER) || caps.needs_update() {
         return Err(UPDATE);
     }
+    if signed && card == Card::Blackwell && caps.init_result.is_some_and(|result| !succeeded(result)) {
+        return Err("NGX reported a DLSS 5 initialization error");
+    }
     if signed && caps.available == Some(1) {
         return Ok(Route::SignedNgx);
+    }
+    if signed && card == Card::Blackwell && caps.silent() {
+        // The floor was checked above. Unknown driver versions cannot
+        // establish that initializing the signed model directly is safe.
+        driver.ok_or("Cannot verify NVIDIA driver version for direct mode")?;
+        return Ok(Route::SignedDirect);
     }
     if matches!(card, Card::Legacy | Card::Ada) {
         // A missing driver version cannot establish that direct mode is safe.
@@ -513,7 +554,7 @@ fn dlss_fg_count(wanted: u32, running: Option<crate::dlssfg::Generator>, active:
 
 struct Selection {
     evidence: Evidence,
-    _signed: Vec<LocalCopy>,
+    _signed: Vec<Compatibility>,
     compat: Option<Compatibility>,
     ngx: &'static Ngx,
 }
@@ -552,21 +593,38 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
     // An absent signed model can permit compatibility. An invalid signature
     // or redirect anywhere NGX can search always stops both paths.
-    let copies = signed_copies(
+    let mut copies = signed_copies(
         program,
         ngx.model_dir.as_deref(),
         &ngx.extra_dirs,
-        verify_copy,
+        |dir| {
+            Ok(verify_copy(dir)?.map(|copy| Compatibility {
+                copy,
+                path: dir.join(RUNTIME),
+            }))
+        },
     )?;
     let driver = driver_version();
     if driver.is_some_and(|v| v < MIN_DRIVER) {
         return Err(UPDATE);
     }
     let caps = Parameters::new(ngx)?.probe();
+    tracing::info!(
+        ?card,
+        ?driver,
+        signed_copies = copies.len(),
+        available = ?caps.available,
+        needs_updated_driver = ?caps.needs_driver,
+        feature_init_result = ?caps.init_result.map(|v| format!("{v:#x}")),
+        "DLSS neural rendering: NGX capability probe"
+    );
     let route = select(card, !copies.is_empty(), driver, caps)?;
     let compat = match route {
         Route::SignedNgx => None,
         Route::OpenNrDirect => Some(compatibility(program)?),
+        // Reuse the first verified handle in NGX search order. Every other
+        // copy stays pinned too, including across subsequent F10 toggles.
+        Route::SignedDirect => Some(copies.remove(0)),
     };
     tracing::info!(?route, ?driver, "DLSS neural rendering: selected runtime");
     Ok(Selection {
@@ -606,14 +664,14 @@ pub(super) struct Calls {
 // retirement path with a drop recorder in place of the loaded module.
 pub(super) enum Backend<Owner = direct::Session> {
     SignedNgx(Calls),
-    OpenNrDirect(Calls, Owner),
+    Direct(Calls, Owner),
 }
 
 impl<Owner> Backend<Owner> {
     fn call<T>(&self, call: impl FnOnce(&Calls) -> T) -> T {
         match self {
             Self::SignedNgx(calls) => call(calls),
-            Self::OpenNrDirect(calls, _) => caller::scoped(|| call(calls)),
+            Self::Direct(calls, _) => caller::scoped(|| call(calls)),
         }
     }
 }
@@ -623,18 +681,31 @@ impl Backend {
     pub(super) fn open(host: &Host) -> Result<Option<Self>, String> {
         let selection = selection(host)?;
         let ngx = selection.ngx;
+        let signed_ngx = || Self::SignedNgx(Calls {
+            create: ngx.create,
+            evaluate: ngx.evaluate,
+            release: ngx.release,
+        });
         match &selection.compat {
-            None => Ok(Some(Self::SignedNgx(Calls {
-                create: ngx.create,
-                evaluate: ngx.evaluate,
-                release: ngx.release,
-            }))),
+            None => Ok(Some(signed_ngx())),
             Some(compat) => {
                 if selection.evidence.blocked() {
                     return Ok(None);
                 }
-                let (calls, session) = direct::Session::open(compat, &host.device, ngx)?;
-                Ok(Some(Self::OpenNrDirect(calls, session)))
+                // Selection is cached, but each new session owns a fresh
+                // capability map. Honor changes before loading the DLL.
+                let caps = Parameters::new(ngx)?;
+                let probe = caps.probe();
+                let evidence = &selection.evidence;
+                if evidence.route == Route::SignedDirect {
+                    if select(evidence.card, true, evidence.driver, probe)? == Route::SignedNgx {
+                        return Ok(Some(signed_ngx()));
+                    }
+                } else if probe.needs_update() {
+                    return Err(UPDATE.into());
+                }
+                let (calls, session) = direct::Session::open(compat, &host.device, caps)?;
+                Ok(Some(Self::Direct(calls, session)))
             }
         }
     }
@@ -788,7 +859,7 @@ mod tests {
             release,
         };
         let ngx = Arc::new(Backend::<Owner>::SignedNgx(calls(signed)));
-        let compat = Arc::new(Backend::OpenNrDirect(calls(direct), Owner));
+        let compat = Arc::new(Backend::Direct(calls(direct), Owner));
         // Opaque IDs, never dereferenced. The retirement queue owns the
         // last reference to both sessions after the presenter lets go.
         let feature = |session: &Arc<Backend<Owner>>, id: usize| Feature {
@@ -981,6 +1052,9 @@ mod tests {
             "RTX PRO 60000 Blackwell",
             "RTX PRO 7000 Blackwell",
             "RTX 5000 Blackwell",
+            "RTX PRO 5000 72 GB Blackwell",
+            "RTX PRO 5000 96GB Blackwell",
+            "RTX PRO 4000 72GB Blackwell",
             "",
         ] {
             assert_eq!(card(Vendor::Nvidia, false, name), None, "{name}");
@@ -1021,6 +1095,8 @@ mod tests {
             "RTX PRO 4000 Blackwell SFF Edition",
             "RTX PRO 4500 Blackwell",
             " nvidia RTX pro  5000 Blackwell Generation Laptop GPU ",
+            "NVIDIA RTX PRO 5000 48GB Blackwell",
+            "NVIDIA RTX PRO 5000 72GB Blackwell",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
             "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ];
@@ -1126,17 +1202,74 @@ mod tests {
                 init_result: Some(UNSUPPORTED),
                 ..Default::default()
             };
+            // NGX names an init error without reporting availability.
+            let init_error = Capabilities {
+                init_result: Some(UNSUPPORTED),
+                ..Default::default()
+            };
             for signed in [false, true] {
-                for caps in [Capabilities::default(), unsupported] {
+                for caps in [Capabilities::default(), unsupported, init_error] {
                     let fallback = select(adapter, signed, Some(61088), caps);
-                    if expected == Card::Blackwell {
-                        assert!(fallback.is_err(), "{name} must stay signed-NGX-only");
-                    } else {
-                        assert_eq!(fallback, Ok(Route::OpenNrDirect));
+                    match (expected, signed) {
+                        // Blackwell runs only the vendor-signed model: through
+                        // NGX when offered, directly only when NGX is silent,
+                        // never when NGX reports the feature unavailable.
+                        (Card::Blackwell, true) if caps.silent() => {
+                            assert_eq!(fallback, Ok(Route::SignedDirect), "{name}")
+                        }
+                        (Card::Blackwell, true) => {
+                            assert!(fallback.is_err() && fallback != Err(MISSING), "{name}")
+                        }
+                        (Card::Blackwell, false) => assert_eq!(fallback, Err(MISSING), "{name}"),
+                        (Card::Legacy | Card::Ada, _) => {
+                            assert_eq!(fallback, Ok(Route::OpenNrDirect), "{name}")
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn signed_direct_requires_a_known_driver_and_complete_ngx_silence() {
+        let choose = |driver, caps| select(Card::Blackwell, true, driver, caps);
+        let silent = Capabilities::default();
+        assert!(choose(None, silent).is_err());
+        assert_eq!(choose(Some(61087), silent), Err(UPDATE));
+        assert_eq!(choose(Some(61088), silent), Ok(Route::SignedDirect));
+        assert_eq!(select(Card::Blackwell, false, Some(61088), silent), Err(MISSING));
+        for available in [None, Some(0), Some(1)] {
+            for needs_driver in [None, Some(0), Some(1)] {
+                for init_result in [None, Some(0), Some(1), Some(0xBAD0_0001), Some(OUT_OF_DATE)] {
+                    let caps = Capabilities { available, needs_driver, init_result };
+                    let result = choose(Some(61664), caps);
+                    if needs_driver == Some(1) || init_result == Some(OUT_OF_DATE) {
+                        assert_eq!(result, Err(UPDATE));
+                    } else if init_result == Some(0xBAD0_0001) {
+                        assert!(result.is_err());
+                    } else if available == Some(1) {
+                        assert_eq!(result, Ok(Route::SignedNgx));
+                        assert_eq!(choose(None, caps), Ok(Route::SignedNgx));
+                    } else if available.is_none() && needs_driver.is_none() && init_result.is_none() {
+                        assert_eq!(result, Ok(Route::SignedDirect));
+                    } else {
+                        assert!(result.is_err(), "{caps:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_signed_model_stops_discovery_even_with_a_silent_driver() {
+        let root = std::env::temp_dir().join(format!("larp-nr-invalid-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dll = root.join(RUNTIME);
+        std::fs::write(&dll, b"not a signed model").unwrap();
+        let result = signed_copies(&root, None, &[], verify_copy);
+        std::fs::remove_file(dll).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(matches!(result, Err(INVALID)));
     }
 
     #[test]
@@ -1233,6 +1366,52 @@ mod tests {
                 assert!(compatibility(&link).is_err());
             }
         }
+    }
+
+    #[test]
+    fn model_pins_reject_a_file_as_a_directory_at_open_and_recheck() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(matches!(open_component(&exe, true), Err(NOT_LOCAL)));
+
+        // Supply a wrong-type handle after a valid one to exercise the second
+        // check without racing a filesystem change or requiring symlink rights.
+        let parent = open_component(exe.parent().unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let wrong = File::open(&exe).unwrap();
+        assert!(matches!(
+            open_pinned_model(&exe, &[parent, wrong]),
+            Err(NOT_LOCAL)
+        ));
+    }
+
+    #[test]
+    fn pinned_directory_allows_bindings_replacement_but_keeps_the_model_read_only() {
+        let root = std::env::temp_dir().join(format!("larp-nr-bindings-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let model = root.join(RUNTIME);
+        let bindings = root.join("bindings.ini");
+        let tmp = root.join("bindings.ini.new");
+        std::fs::write(&model, b"test model").unwrap();
+        std::fs::write(&bindings, b"old").unwrap();
+
+        let parent = open_component(&root, true).unwrap().unwrap();
+        let file = open_pinned_model(&model, std::slice::from_ref(&parent))
+            .unwrap()
+            .unwrap();
+        // Match the F10 save path: replace the old file while NR still holds both handles.
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::rename(&tmp, &bindings).unwrap();
+        assert_eq!(std::fs::read(&bindings).unwrap(), b"new");
+        assert!(OpenOptions::new().write(true).open(&model).is_err());
+        assert!(std::fs::rename(&model, root.join("moved.dll")).is_err());
+        drop(file);
+        assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
+
+        drop(parent);
+        std::fs::remove_file(bindings).unwrap();
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

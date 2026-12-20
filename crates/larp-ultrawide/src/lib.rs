@@ -57,7 +57,9 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// [`start`] uses VODKA's pools where they cover the ini settings. With
 /// an explicit `custom` size, always use VODKA's pools and apply only
 /// the resolution, aspect and UI patches at that size, for VODKA's own
-/// Resolution option asking for a size the title does not list (3440x1440 or 16:10).
+/// Resolution option asking for a size the title does not list. The launcher
+/// and Benchmark offer 24 sizes across 16:9, 16:10, 21:9, 32:9, 3:2 and 4:3.
+/// An explicit size takes precedence over Ultrawide options (uw-options.ini).
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
@@ -100,6 +102,11 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
 /// loaded, before what depends on the answer.
 pub fn settle() -> bool {
     patches::GATE.settle()
+}
+
+/// Whether the host can cover an explicit output with default patch options.
+pub fn host_covers_size(res: (u32, u32)) -> bool {
+    patches::host_covers(&options::Options { res: Some(res), ..Default::default() })
 }
 
 /// The size the UI is laid out at for a `res` output with the default

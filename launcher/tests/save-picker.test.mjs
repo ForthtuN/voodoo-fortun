@@ -27,7 +27,7 @@ function fixture() {
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, listSeparator: () => ', ', esc: String, backendText: String,
     el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
-    refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
+    refreshSettings() {}, refreshReady() {}, updateChrome() { state.refreshedChrome = true }, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
     currentSaves: async dataDir => ({ path: dataDir, slots: 2, newest: null }),
@@ -78,6 +78,7 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   old.resolve([])
   checks.resolve([])
   await startup
+  assert.equal(s.refreshedChrome, true)
   assert.match(s.html, /Chosen folder/)
   assert.equal(s.notice, undefined)
 

@@ -105,6 +105,9 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
+    if opt.def.target == OptionTarget::ColorFilter {
+        return format!("{v:.0}%");
+    }
     if opt.def.target == OptionTarget::PanelScale {
         return format!("{:.0}%", v * 100.0);
     }

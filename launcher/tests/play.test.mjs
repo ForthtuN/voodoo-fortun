@@ -7,13 +7,13 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
+const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -59,6 +59,61 @@ test('Play when done is consumed once and only a successful current run establis
   assert.equal(s.finishPreparation(), false)
   s.values.depth_of_field = 'off'
   assert.equal(s.shadersReady(), false)
+})
+
+test('Benchmark remembers successful preparation for each profile and matching inputs', () => {
+  const s = fixture()
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+  s.beginPreparation()
+  s.finishPreparation()
+  assert.equal(s.shadersReady('series-s'), true)
+  assert.equal(s.shadersReady('series-x'), false)
+  s.config.launch.console = 'series-x'
+  s.beginPreparation()
+  s.finishPreparation()
+  assert.equal(s.shadersReady('series-x'), true)
+  assert.equal(s.shadersReady('series-s'), true)
+  s.config.paths.cacheDir = 'changed'
+  assert.equal(s.shadersReady('series-s'), false)
+})
+
+test('readiness belongs to the console that Balanced and Full prepared pipelines for', () => {
+  const prepare = (s, change = () => {}) => {
+    s.beginPreparation()
+    change(s)
+    s.process = { kind: 'shaders', active: false }
+    s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+    s.finishPreparation()
+    return s
+  }
+  for (const mode of ['full', 'balanced']) {
+    const s = fixture()
+    s.config.launch.prepareMode = mode
+    prepare(s)
+    assert.equal(s.shadersReady(), true, mode)
+    s.config.launch.console = 'series-x'
+    assert.equal(s.shadersReady(), false, mode)
+    assert.equal(s.shadersReady('series-s'), true, mode)
+    assert.equal(s.shadersReady('series-x'), false, mode)
+    assert.match(s.renderFactsBarInner(), /Not checked/)
+    s.config.launch.console = 'series-s'
+    assert.equal(s.shadersReady(), true, mode)
+
+    // A change while preparing leaves the result with the console it was started for.
+    const changed = fixture()
+    changed.config.launch.prepareMode = mode
+    prepare(changed, s => { s.config.launch.console = 'series-x' })
+    assert.equal(changed.shadersReady(), false, mode)
+    changed.config.launch.console = 'series-s'
+    assert.equal(changed.shadersReady(), true, mode)
+  }
+  // Fast translates shaders without pipelines, the same for every console.
+  const fast = fixture()
+  fast.config.launch.prepareMode = 'fast'
+  prepare(fast)
+  fast.config.launch.console = 'series-x'
+  assert.equal(fast.shadersReady(), true)
 })
 
 test('cancelling, failure, compatibility, incomplete output and changed paths never auto-launch', () => {
@@ -306,4 +361,18 @@ test('DLSS frame generation needs Streamline only with FSR or TAAU upscaling on 
     s.packages[1].status = 'Missing'
     assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
   }
+})
+
+test('a failed game file check replaces idle readiness until the next successful check', () => {
+  const s = fixture()
+  s.setupChecks = [{ id: 'gamefiles', status: 'bad' }]
+  assert.deepEqual([...s.playHeading()], ['Game files · Fix needed', 'System → Health'])
+  assert.deepEqual([...s.statusText()], ['Game files · Fix needed', 'System → Health'])
+  assert.equal(s.firstRunReady(), true)
+  s.process = { active: true, kind: 'play' }
+  assert.match(s.statusText()[0], /^Running/)
+  s.process = undefined
+  s.setupChecks = [{ id: 'gamefiles', status: 'ok' }, { id: 'driver', status: 'bad' }]
+  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.equal(s.statusText()[0], 'Ready to play')
 })

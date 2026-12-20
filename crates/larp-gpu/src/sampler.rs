@@ -73,11 +73,43 @@ impl Fields {
 }
 
 /// `LARP_SECONDARY_MIP_BIAS`: include the console's secondary sampler LOD bias
-/// (word 12) when building host samplers. Defaults on; `0` / `off` disables it
-/// for matched visual comparisons.
+/// (word 12) when building host samplers. Off unless set to `1`, `on`,
+/// `true` or `yes`: added
+/// to the title's own (already negative) bias it made fine repeating textures
+/// alias into moire in motion (#3849), and what the console does with the
+/// field is not confirmed yet.
 fn secondary_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_SECONDARY_MIP_BIAS", "secondary sampler mip bias")
+    crate::perf_flags::env_opt_in(&ON, SECONDARY_MIP_BIAS, "secondary sampler mip bias")
+}
+
+/// The switch [`secondary_bias_enabled`] reads.
+const SECONDARY_MIP_BIAS: &str = "LARP_SECONDARY_MIP_BIAS";
+
+/// The distinct secondary biases the title has asked for, each logged once
+/// with the primary bias it came with, so a log shows how far word 12 moves
+/// the samplers whether or not it is applied. The title makes its samplers
+/// once at start; past [`SEEN_MOST`] distinct values the rest go unlogged.
+const SEEN_MOST: usize = 32;
+
+fn note_secondary(primary: f32, secondary: f32, applied: bool) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    if secondary == 0.0 {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bits = secondary.to_bits();
+    if seen.len() >= SEEN_MOST || seen.contains(&bits) {
+        return;
+    }
+    seen.push(bits);
+    tracing::info!(
+        primary,
+        secondary,
+        applied,
+        result = level_bias(primary, secondary, applied),
+        "sampler: the title gave a secondary LOD bias (word 12)"
+    );
 }
 
 /// Secondary bias is signed 1.4. Combine the title fields before the
@@ -99,6 +131,12 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_with(words, secondary_bias_enabled())
+}
+
+/// [`console`] with the secondary bias switch given, so tests don't depend
+/// on the environment they run in.
+fn console_with(words: &[u32; 27], use_secondary: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -108,7 +146,10 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12), secondary_bias_enabled()),
+        bias: {
+            note_secondary(f(11), f(12), use_secondary);
+            level_bias(f(11), f(12), use_secondary)
+        },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -120,6 +161,9 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 mod tests {
     use super::*;
 
+    /// Opted in (`LARP_SECONDARY_MIP_BIAS=1`), the words are combined
+    /// before the shared host policy; by default `console` keeps the
+    /// title's primary bias alone.
     #[test]
     fn combine_bias_words_before_host_policy() {
         let mut words = [0; 27];
@@ -138,8 +182,15 @@ mod tests {
         ] {
             words[11] = primary.to_bits();
             words[12] = secondary.to_bits();
-            assert_eq!(console(&words).MipLODBias.to_bits(), expected.to_bits());
+            assert_eq!(console_with(&words, true).MipLODBias.to_bits(), expected.to_bits());
+            assert_eq!(console_with(&words, false).MipLODBias.to_bits(), level_bias(primary, secondary, false).to_bits());
         }
+    }
+
+    #[test]
+    fn the_secondary_bias_reads_its_documented_switch() {
+        // The name the manifest's runtime-only list and the docs use.
+        assert_eq!(SECONDARY_MIP_BIAS, "LARP_SECONDARY_MIP_BIAS");
     }
 
     #[test]
@@ -158,7 +209,9 @@ mod tests {
             words[1..=3].copy_from_slice(&filters);
             for bias in [-1.5f32, -0.0, 0.5] {
                 words[11] = bias.to_bits();
-                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+                for secondary in [false, true] {
+                    assert_eq!(console_with(&words, secondary).MipLODBias.to_bits(), words[11]);
+                }
             }
         }
     }

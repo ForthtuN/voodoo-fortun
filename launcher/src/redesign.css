@@ -851,6 +851,7 @@
   height: 36px;
   border-radius: 7px;
   background: var(--surface);
+  overflow: hidden;
 }
 .picker:has(select:focus-visible) {
   outline: 2px solid var(--fg);
@@ -864,7 +865,7 @@
   place-items: center;
   flex: none;
   width: 32px;
-  border-radius: 7px;
+  border-radius: 0;
   color: var(--fg-muted);
 }
 .picker .step svg {
@@ -897,11 +898,26 @@
   align-items: center;
   justify-content: center;
   padding: 0 2px 7px;
-  border-radius: 5px;
+  border-radius: 0;
   font: 600 15px/1.2 var(--font-sans);
 }
-.choice:has(select:hover:enabled) {
+.choice:has(:is(select, .dropdown-trigger):hover:enabled) {
   background: var(--surface-hover);
+}
+/* Keep the center hit area separate from the two step buttons. */
+.picker .choice > .dropdown-trigger {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  height: 100%;
+  opacity: 0;
+  transform: none;
+}
+.picker:has(.dropdown-trigger:is(:focus-visible, [aria-expanded="true"])) {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-soft);
+}
+.choice:has(.dropdown-trigger[aria-expanded="true"]) {
+  background: var(--accent-soft);
 }
 .choice:has(.pips:empty) {
   padding-bottom: 0;
@@ -1169,6 +1185,14 @@
 }
 #row-reset {
   margin-top: 10px;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding-block: 6px;
+  white-space: normal;
+  text-align: start;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 #inspector-notes {
   display: flex;

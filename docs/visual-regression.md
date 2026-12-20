@@ -7,7 +7,7 @@ Every performance comparison needs a separate rendering check. Faster frames can
 Run from the intended checkout. Use its tracked scripts/virage/run-vodka-virage.ps1,
 visual-probe.py, record-session.py, review.py and compare-virage-runs.py for
 manual and unattended work. The external suite supplies tracks and zone data.
-The pinned recorder checkout supplies VIrage v0.7.0. External wrappers, old
+The pinned recorder checkout supplies VIrage v0.7.2. External wrappers, old
 settings manifests and PIX diagnostics cannot qualify a release. Re-collect
 pre-v1 baselines missing `profileLock` or `gameExit`. Never backfill either field.
 
@@ -93,7 +93,7 @@ for media checks and JSON Schema validation with the following command.
 python -I -B -m pip install --require-hashes -r scripts/evidence/requirements.lock
 ~~~
 
-Keep the private v0.7.0 checkout, five presets with their original relative
+Keep the private v0.7.2 checkout, five presets with their original relative
 includes, zone data and evidence off Git. Use an idle machine, extracted release
 packages outside the player install, a reviewed staged runtime directory and
 one frozen cache and title settings seed. The collector creates independent copies.
@@ -177,6 +177,46 @@ The 8 GB GPU requirement allows DXGI readings of at least 7500 MB.
 Tails use nearest rank on raw QPC differences. Low-sample p99.9 is flagged.
 Use --root for an explicit private reference root when needed. The optional outcomes
 adapter runs after publication. Fixture jobs set VODKA_EVIDENCE_FIXTURE=1.
+
+### Automatic frame pacing
+
+Run the comparator on the two recording directories containing `run.json` and
+`frames.csv`. It prints baseline and candidate pacing to stderr for each pass
+and route. JSON goes to stdout or `--json-out`. Read the `observed` object of
+each `PACING` entry in `checks`. A passing pacing check requires complete
+measurements on both sides. Inspect `pacing_review_flags` even when the verdict is PASS.
+
+For each adjacent pair of Present intervals, take the absolute difference in
+milliseconds. Report the median, linearly interpolated p95 at rank
+`0.95 * (pairs - 1)` starting from zero, and the count, denominator and percentage
+strictly above 10 ms. These measure application submissions. They cannot establish
+display cadence. Keep CSV order and the recorder's dominant swap chain. Restart
+after any chain change, missing or invalid sample, time discontinuity, warmup,
+pass change or window boundary. When swap chains alternate A, B, A, never pair
+the two A intervals. Quarter checkpoints label a continuous flight.
+
+For `city-cpu-night`, also inspect the heavy section from 10 s inclusive to 30 s
+exclusive. Both interval timestamps must be in that window. Subtract the pass's
+`capture_start_qpc_ns` from each frame's QPC timestamp. For elapsed-only data,
+add session elapsed time to the session origin before subtracting the pass origin.
+The window requires valid samples inside it within 250 ms of both edges.
+Never infer the window from frame counts.
+
+A failed, cancelled or otherwise unfinished pass counts as `incomplete` even
+when its truncated CSV matches the saved sample count. Contamination of a pass
+or the entire recording also marks affected measurements `incomplete`. A window
+with pairs but missing edge coverage is `incomplete`. Without a valid pair it
+is `unavailable`. Both states yield an unverified check and suppress review flags.
+
+Treat `unavailable` or `incomplete` as missing evidence. Retain the original
+files and recollect before scoring. Unsealed recordings can show diagnostic
+pacing, but still return INVALID with exit 2 and no headline deltas.
+
+Investigate every `REVIEW:` line, including when mean FPS rises. The advisory
+screen highlights an increase of at least 1 ms in median or p95 absolute change
+or 2 percentage points in jump share. Neither the screen nor the descriptive
+10 ms cutoff sets a regression budget. Calibrate any future hard limits with
+repeated matched unchanged controls on each route and profile.
 
 ### Evidence adapter
 

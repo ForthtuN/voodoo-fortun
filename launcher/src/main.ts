@@ -2,6 +2,7 @@ import { editRunner, resolvePendingImport, runRunnerAction } from './runner-acti
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
+import { dropdownTarget, installDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
@@ -298,7 +299,7 @@ function wireEvents(): void {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
-      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (handleBindingChange(target)) {
       if (target.dataset.kbBool === 'nativeAim') drawSettingsTabContent()
       else syncSettingsCounts()
@@ -406,7 +407,7 @@ function wireEvents(): void {
       if (event.key === 'Escape' && profileForm && !profileForm.hidden) {
         event.preventDefault()
         profileForm.hidden = true
-        el('settings-profile')?.focus()
+        dropdownTarget(el('settings-profile'))?.focus()
         return
       }
       if (navigate(event)) return
@@ -529,6 +530,8 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
     if (state.process.kind === 'shaders') beginPreparation()
   }
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
+  // After finishPreparation, so the page sees whether shaders are now ready.
+  if (state.tab === 'Benchmark' && wasActive !== state.process.active) renderPane()
   if (!state.process.active) {
     state.stopping = false
     // Run an automatic runtime install that waited for the game to exit.
@@ -589,6 +592,7 @@ async function main(): Promise<void> {
   ])
 
   applyThemeToDocument(state.config.theme)
+  installDropdowns(app, () => !!state.capturingBind)
   wireEvents()
   renderPane()
   void syncWindowMaxState()

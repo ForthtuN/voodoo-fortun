@@ -38,7 +38,7 @@ macro_rules! host {
 pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
+/// separator except at a drive root, no NUL).
 static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
 
 fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
@@ -152,16 +152,24 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
+    Some(mounted_path(prefix, root, &rest[2..]))
+}
+
+fn mounted_path(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return out;
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+    // A drive root already supplies the separator. Verbatim paths get no
+    // host cleanup, so do not duplicate it even for a rooted tail.
+    let is_separator = |c: &u16| SEPARATORS.contains(c);
+    let ends_in_separator = root.last().is_some_and(is_separator);
+    let starts_with_separator = tail.first().is_some_and(is_separator);
+    let tail = if ends_in_separator && starts_with_separator { &tail[1..] } else { tail };
+    if !ends_in_separator && !starts_with_separator {
         out.push(b'\\'.into());
     }
     let verbatim = !prefix.is_empty();
@@ -173,7 +181,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
-    Some(out)
+    out
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -815,5 +823,41 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_path(root: &str, prefix: &[u16], tail: &str, expected: &str) {
+        let root = root_wide(Path::new(root));
+        let tail: Vec<_> = tail.encode_utf16().collect();
+        let actual = mounted_path(prefix, &root, &tail);
+        assert_eq!(String::from_utf16(&actual).unwrap(), format!("{expected}\0"));
+    }
+
+    #[test]
+    fn drive_root_supplies_its_own_separator() {
+        for tail in [r"\dir/name", "/dir/name", "dir/name"] {
+            check_path(r"D:\", &VERBATIM, tail, r"\\?\D:\dir\name");
+            check_path(r"D:\", &[], tail, r"D:\dir/name");
+        }
+        check_path(r"D:\", &VERBATIM, "", r"\\?\D:\");
+        check_path(r"D:\", &[], "", r"D:\");
+        for tail in [r"\name", "name"] {
+            check_path(r"D:\game", &VERBATIM, tail, r"\\?\D:\game\name");
+            check_path(r"D:\game", &[], tail, r"D:\game\name");
+        }
+        check_path(r"D:\game", &[], "", r"D:\game\");
+    }
+
+    #[test]
+    fn drive_root_names_the_same_file_across_the_long_path_threshold() {
+        // A leading separator takes root.len() + tail.len() from LONG - 1
+        // to LONG. Only the latter goes through verbatim().
+        let name = "a".repeat(LONG - 1 - r"D:\dir/".len());
+        check_path(r"D:\", &[], &format!("dir/{name}"), &format!(r"D:\dir/{name}"));
+        check_path(r"D:\", &[], &format!(r"\dir/{name}"), &format!(r"\\?\D:\dir\{name}"));
     }
 }

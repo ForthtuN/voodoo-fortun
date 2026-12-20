@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Collect one private VIrage v0.7.0 session from a verified staged package.
+Collect one private VIrage v0.7.2 session from a verified staged package.
 .DESCRIPTION
 Use a frozen cache, title settings, runtime tree and package inventory. Pass both
 capture switches for unscored evidence. No inherited game overrides or extra args.

@@ -14,6 +14,7 @@ async function open(startupStatus, duringLoad = []) {
   const listeners = new Map(), notices = [], chrome = []
   let mounted = false
   const state = {
+    app: {}, installDropdowns() {},
     async listen(name, handler) { listeners.set(name, handler) },
     async invoke(name) {
       assert.equal(name, 'bootstrap')

@@ -30,6 +30,7 @@ function fixture() {
     runtimeDir: '/install', core: config.paths.larpExe, messages: [],
   }
   const s = {
+    syncDropdowns() {}, dropdownTarget: field => field,
     calls, config, boot: { config, platform, appVersion: '1' }, t, structuredClone, icons: {},
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, savingCount: 0, configQueue: Promise.resolve(),
     updateSyncPill() {}, flashSaved() {}, updateChrome() {}, redraw() {}, flushPendingWrites() {},

@@ -60,7 +60,7 @@ pub(super) fn reserve(size: u64) -> Option<crate::cardmem::PlacedGuard<'static>>
     Some(guard)
 }
 
-pub(super) fn give<T>(
+pub(super) fn give<T: Send + 'static>(
     chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8],
     is_card: impl Fn(&T) -> bool, query: impl FnOnce() -> bool, fast: bool,
 ) {
@@ -104,20 +104,27 @@ pub(super) fn give<T>(
         alive[2].fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    let (count, bytes) = (chunks.len(), spare.bytes);
+    let frame = crate::frame::current();
+    let aged = spare.surplus.sweep(frame, super::SURPLUS_GRACE);
+    let aged_bytes: u64 = aged.iter().map(|(_, size)| size).sum();
+    alive[3].fetch_sub(aged.len() as u64, Ordering::Relaxed);
+    alive[4].fetch_sub(aged_bytes, Ordering::Relaxed);
+    let (count, bytes) = (chunks.len(), spare.bytes + spare.surplus.bytes);
     spare.give_filtered(chunks, |chunk| release_card && is_card(chunk));
+    let mut pressured = Vec::new();
+    if release_card {
+        pressured.extend(chunks.extract_if(.., |(chunk, _)| is_card(chunk)));
+    }
+    spare.surplus.park(chunks, frame, |size| matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK), &is_card);
     if chunks.len() != count {
         alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
-        alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
-    }
-    if !chunks.is_empty() {
-        alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
-        alive[2].fetch_sub(chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1)), Ordering::Relaxed);
+        alive[4].fetch_add(spare.bytes + spare.surplus.bytes - bytes, Ordering::Relaxed);
     }
     super::SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
+    super::SPARE_PARKED_CARD_BYTES.store(spare.surplus.card_bytes, Ordering::Relaxed);
     drop(spare);
     if release_card {
-        let (count, bytes) = evicted.iter().chain(chunks.iter()).filter(|(c, _)| is_card(c))
+        let (count, bytes) = evicted.iter().chain(pressured.iter()).filter(|(c, _)| is_card(c))
             .fold((0u64, 0u64), |(n, b), (_, size)| (n + 1, b.saturating_add(*size)));
         if count != 0 {
             note(3, count, bytes);
@@ -127,11 +134,19 @@ pub(super) fn give<T>(
         }
     }
     let _ = skipped;
-    drop(evicted);
+    let mut gone = aged;
+    gone.append(&mut evicted);
+    gone.append(&mut pressured);
     if chunks.capacity() > 4 {
-        *chunks = Vec::new();
+        gone.append(&mut std::mem::take(chunks));
     } else {
-        chunks.clear();
+        gone.append(chunks);
+    }
+    if !gone.is_empty() {
+        let bytes = gone.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
+        alive[1].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        alive[2].fetch_sub(bytes, Ordering::Relaxed);
+        super::release_later(gone, bytes);
     }
 }
 

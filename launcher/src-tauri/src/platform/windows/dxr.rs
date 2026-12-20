@@ -20,16 +20,13 @@
 use crate::pcsetup::dxr::{
     AppProfile, DXR_SETTING, Drs, DrsStore, DrsWrite, DxrBackup, Guard, Metadata, SettingRead, Stage, TierQuery,
 };
-use std::ffi::c_void;
-use std::path::Path;
+use std::ffi::{CString, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub(crate) fn query_tier(luid: Option<(u32, i32)>) -> TierQuery {
+pub(crate) fn query_tier(luid: Option<(u32, i32)>, agility: Option<&Path>) -> TierQuery {
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12CreateDevice, ID3D12Device,
-    };
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4};
 
     let failed = |stage, error: windows::core::Error| TierQuery::Failed { stage, hresult: error.code().0 };
@@ -47,12 +44,9 @@ pub(crate) fn query_tier(luid: Option<(u32, i32)>) -> TierQuery {
             Ok(adapter) => adapter,
             Err(error) => return failed(Stage::Adapter, error),
         };
-        let mut device: Option<ID3D12Device> = None;
-        if let Err(error) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
-            return failed(Stage::Device, error);
-        }
-        let Some(device) = device else {
-            return TierQuery::Failed { stage: Stage::Device, hresult: windows::Win32::Foundation::E_POINTER.0 };
+        let device = match host_device(&adapter, agility) {
+            Ok(device) => device,
+            Err(error) => return failed(Stage::Device, error),
         };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         if let Err(error) = device.CheckFeatureSupport(
@@ -480,6 +474,61 @@ pub(crate) fn load_backup() -> Result<Option<DxrBackup>, u32> {
     super::pagefile::load_record(DXR_BACKUP)
 }
 
+/// The `D3D12SDKVersion` that `vodka.exe` exports (`apps/larp/src/agility.rs`):
+/// the version of the Agility SDK runtime it loads from `D3D12\` beside it.
+pub(crate) const AGILITY_SDK_VERSION: u32 = 620;
+
+/// The runner's Agility SDK folder, `D3D12\` beside it, when it holds the
+/// runtime.
+pub(crate) fn agility_dir(runner: &Path) -> Option<PathBuf> {
+    let dir = runner.parent()?.join("D3D12");
+    dir.join("D3D12Core.dll").is_file().then_some(dir)
+}
+
+/// `dir` as the nul-terminated path ending in `\` that a device factory
+/// takes; `None` unless it is ASCII, as the factory reads a narrow string.
+fn sdk_path(dir: &Path) -> Option<CString> {
+    let text = dir.to_str().filter(|text| text.is_ascii())?;
+    let text = if text.ends_with('\\') { text.to_owned() } else { format!("{text}\\") };
+    CString::new(text).ok()
+}
+
+/// A device on `adapter` from the runtime the game itself uses: the Agility
+/// SDK in `agility` when one is given and loads, else the system's. The
+/// system's runtime of Windows 10 reports no Shader Model 6.6, no enhanced
+/// barriers and no `ID3D12Device10`, all of which the game gets from the
+/// Agility SDK, so a check on it alone finds no usable card (#4774).
+fn host_device(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1, agility: Option<&Path>,
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        CLSID_D3D12SDKConfiguration, D3D12CreateDevice, D3D12GetInterface, ID3D12Device, ID3D12DeviceFactory,
+        ID3D12SDKConfiguration1,
+    };
+    let from_sdk = |path: CString| -> Option<ID3D12Device> {
+        // SAFETY: the configuration and factory are owned COM objects; the
+        // path is a live nul-terminated string for the call that reads it.
+        unsafe {
+            let mut config: Option<ID3D12SDKConfiguration1> = None;
+            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).ok()?;
+            let factory: ID3D12DeviceFactory = config?
+                .CreateDeviceFactory(AGILITY_SDK_VERSION, windows::core::PCSTR(path.as_ptr().cast()))
+                .ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            device
+        }
+    };
+    if let Some(device) = agility.and_then(sdk_path).and_then(from_sdk) {
+        return Ok(device);
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: D3D12 owns the device it writes to the typed out pointer.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    device.ok_or_else(|| windows::Win32::Foundation::E_POINTER.into())
+}
+
 /// Usable as the runtime's host device would find the adapter: a D3D12
 /// device at feature level 12.0 with Shader Model 6.6 and enhanced
 /// barriers, as `crates/larp-gpu`'s `checked_device` requires. Enhanced
@@ -495,14 +544,13 @@ pub(crate) enum HostFit {
 /// [`HostFit`] of the adapter with this LUID. Read-only: one device for the
 /// feature queries and one closed, never recorded direct list for the
 /// interface check, both released on return.
-pub(crate) fn host_fit(luid: (u32, i32)) -> HostFit {
+pub(crate) fn host_fit(luid: (u32, i32), agility: Option<&Path>) -> HostFit {
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_ARCHITECTURE1,
         D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
-        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D_SHADER_MODEL_6_6, D3D12CreateDevice,
-        ID3D12Device, ID3D12Device4, ID3D12Device10, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D_SHADER_MODEL_6_6, ID3D12Device4,
+        ID3D12Device10, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
     use windows::core::Interface;
@@ -513,11 +561,7 @@ pub(crate) fn host_fit(luid: (u32, i32)) -> HostFit {
         let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(LUID { LowPart: luid.0, HighPart: luid.1 }) else {
             return HostFit::Unusable;
         };
-        let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
-            return HostFit::Unusable;
-        }
-        let Some(device) = device else { return HostFit::Unusable };
+        let Ok(device) = host_device(&adapter, agility) else { return HostFit::Unusable };
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         if device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32).is_err()
             || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0
@@ -581,6 +625,26 @@ impl DrsStore for LiveDrs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agility_version_is_the_one_the_runner_exports() {
+        let agility = include_str!("../../../../../apps/larp/src/agility.rs");
+        assert!(agility.contains(&format!("pub static D3D12SDKVersion: u32 = {AGILITY_SDK_VERSION};")));
+    }
+
+    #[test]
+    fn the_agility_folder_is_d3d12_beside_the_runner_with_its_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("vodka.exe");
+        assert_eq!(agility_dir(&runner), None);
+        std::fs::create_dir(dir.path().join("D3D12")).unwrap();
+        assert_eq!(agility_dir(&runner), None, "a folder without D3D12Core.dll");
+        std::fs::write(dir.path().join("D3D12").join("D3D12Core.dll"), b"").unwrap();
+        assert_eq!(agility_dir(&runner), Some(dir.path().join("D3D12")));
+        assert_eq!(sdk_path(Path::new(r"C:\VODKA\D3D12")).unwrap().to_str().unwrap(), r"C:\VODKA\D3D12\");
+        assert_eq!(sdk_path(Path::new(r"C:\VODKA\D3D12\")).unwrap().to_str().unwrap(), r"C:\VODKA\D3D12\");
+        assert_eq!(sdk_path(Path::new(r"C:\Spiele\Grüße\D3D12")), None);
+    }
 
     #[test]
     fn nvapi_loads_only_from_system32_and_once_per_process() {

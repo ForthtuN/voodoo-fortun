@@ -25,6 +25,7 @@ function fixture() {
   const button = Object.assign(new HTMLElement({ action: 'open-cache' }), { id: 'open-cache', isConnected: true })
   const label = {}, dot = {}
   const state = {
+    closeDropdown() {}, syncDropdowns() {}, dropdownTarget: field => field,
     requiredSetupFailure: () => undefined, pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
     config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,

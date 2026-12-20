@@ -50,7 +50,7 @@ impl Timer {
         unsafe { host.device.CreateQueryHeap(&desc, &mut heap) }.ok()?;
         Some(Self {
             heap: heap?,
-            readback: host.read_back_buffer(crate::hostmem::Pool::FrameGen, 32)?,
+            readback: host.read_back_buffer(crate::hostmem::Pool::ReadBack, 32)?,
             hz,
             pending: None,
         })

@@ -2113,9 +2113,9 @@ void comp_main()
         uint _216 = (asuint(asfloat(heap_ByteAddressBuffer(_170).Load<uint>((min((_165 ? (_163 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _217 = _216 + _214;
         uint _232 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_204).Load<uint>((min(((_217 < _214) ? _216 : _217), 2147483584u) >> 2u) * 4 + 0))) + (_94 >> 1u)), 134217727u)].xxxx.x));
-        _243 = (_232 >> 16u) & 65535u;
-        _244 = (_232 & 255u) << 4u;
-        _245 = ((_232 >> 8u) & 255u) << 4u;
+        _243 = ((_232 >> 16u) & 65535u) | 1u;
+        _244 = (_232 & 511u) << 4u;
+        _245 = ((_232 >> 9u) & 255u) << 4u;
     }
     else
     {

@@ -10,6 +10,11 @@
 .settings-group .setting-info { overflow-wrap: anywhere; }
 .settings-group .setting-label-row { gap: 5px; }
 .settings-group mark { background: var(--accent-soft); color: var(--accent); }
+#settings-content #row-resolution .setting-desc {
+  display: block;
+  margin: 2px 0 0;
+  font-size: 12px;
+}
 .settings-group .quick-runtime { grid-column: 1 / -1; }
 .experimental-warning {
   padding: 12px 14px;

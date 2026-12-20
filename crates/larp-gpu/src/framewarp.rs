@@ -196,6 +196,11 @@ impl WarpState {
 static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
 /// NGX allocation failed, or feature creation/evaluation failed on the main path.
 static NGX_FAILED: AtomicBool = AtomicBool::new(false);
+static WARP_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reserve_active() -> bool {
+    active() && WARP_INITIALIZED.load(Ordering::Relaxed) && !NGX_FAILED.load(Ordering::Relaxed)
+}
 
 /// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
 pub(crate) fn note(state: WarpState) {
@@ -312,6 +317,7 @@ pub fn set_mode(mode: Mode) {
         // Each frame states its own reason again; sticky failures stay.
         STATE.store(WarpState::Ready as u8, Ordering::Relaxed);
         if mode == Mode::Off {
+            WARP_INITIALIZED.store(false, Ordering::Relaxed);
             WARPED_FRAMES.store(0, Ordering::Relaxed);
             SKIPPED_FRAMES.store(0, Ordering::Relaxed);
             LAST_GPU_US.store(0, Ordering::Relaxed);
@@ -1774,7 +1780,7 @@ impl GpuTimer {
         // SAFETY: valid device & query heap desc.
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
-        let readback = host.read_back_buffer(crate::hostmem::Pool::FrameGen, 16)?;
+        let readback = host.read_back_buffer(crate::hostmem::Pool::ReadBack, 16)?;
         Some(Self { heap, readback, freq, pending: None })
     }
 
@@ -2009,6 +2015,7 @@ impl FrameWarpEngine {
     }
 
     fn before_resize(&mut self) {
+        WARP_INITIALIZED.store(false, Ordering::Relaxed);
         self.margin.before_resize();
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
@@ -2237,6 +2244,7 @@ pub(crate) fn record_warp(
         ),
     );
 
+    WARP_INITIALIZED.store(ok, Ordering::Relaxed);
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
         if time_this && let Some(ref mut timer) = eng.timer {
@@ -2324,6 +2332,18 @@ mod tests {
             }
         }
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn warp_allocations_are_tagged_at_creation_once() {
+        let source = include_str!("framewarp.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let field = include_str!("framewarp/field.rs");
+        for code in [source, field] {
+            assert_eq!(code.matches(".CreateCommittedResource(").count(), 1);
+            assert_eq!(code.matches("hostmem::committed(crate::hostmem::Pool::FrameGen").count(), 1);
+        }
+        assert!(source.contains("read_back_buffer(crate::hostmem::Pool::ReadBack, 16)"));
+        assert!(!include_str!("dlssfg.rs").contains("framewarp::tag_new("));
     }
 
     #[test]

@@ -26,6 +26,22 @@ pub(crate) fn check_desktop() -> Result<()> {
     Ok(())
 }
 
+// WebKitGTK composites the launcher UI through GBM DMA-BUF. On the NVIDIA
+// proprietary driver, most often under X11, that path fails and the window
+// stays black with "Failed to create GBM buffer of size 1040x700: Invalid
+// argument" on the terminal (WebKit bug 265154, Tauri issue #13493). The UI
+// does not need GPU acceleration, so default to the software path. An
+// exported value always wins.
+#[cfg(not(test))]
+pub(crate) fn prefer_software_webview() {
+    use std::env;
+
+    if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: Startup, before any other thread can read the environment.
+        unsafe { env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+}
+
 pub(crate) fn open(target: &OsStr) -> Result<()> {
     let mut child = super::command("/usr/bin/xdg-open")
         .arg(target)

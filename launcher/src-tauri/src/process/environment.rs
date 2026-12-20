@@ -94,6 +94,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_NO_LETTERBOX",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -406,11 +407,12 @@ fn build_for_adapter(
     } else if runtime == DlssFg::Int8 {
         child.env("LARP_DLSS_INT8_FG", "1");
     }
-    // With Auto and Ultrawide the game fills the display at its own size and
-    // applies uw-options.ini. A requested size would replace both.
+    // Only Auto can delegate the display size and other options to uw-options.ini.
+    let ultrawide = launch.ultrawide && launch.resolution == DEFAULT;
     let output = if launch.resolution != DEFAULT {
         Some(launch.resolution.as_str())
-    } else if crate::hardware::ultrawide_display(launch.ultrawide, display).is_some() {
+    } else if ultrawide {
+        // Even outside auto_res's bounds, a fixed size in uw-options.ini can apply.
         None
     } else {
         let size = crate::hardware::default_resolution(&launch.console, display);
@@ -431,7 +433,7 @@ fn build_for_adapter(
     }
     child
         .env("LARP_RT", LAUNCH_RT)
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+        .env("LARP_ULTRAWIDE", if ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.
     if kind == Kind::Play || !crate::platform::WRAPPED {
@@ -504,6 +506,9 @@ fn build_for_adapter(
     }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if launch.no_letterbox {
+        child.env("LARP_NO_LETTERBOX", "1");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");

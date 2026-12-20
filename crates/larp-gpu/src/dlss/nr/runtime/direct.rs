@@ -1,7 +1,7 @@
 //! D3D12 direct ABI from larpcity/larp#3157 (31cad6e), by @Git-Uzair
 //! and @morphberry, for @clshortfuse's openNR compatibility builds.
 use super::{Calls, Compatibility, OUT_OF_DATE, Parameters, UNVERIFIED, UPDATE, caller, succeeded};
-use crate::dlss::{NGX_VERSION_API, Ngx, Params, export};
+use crate::dlss::{NGX_VERSION_API, Params, export};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ impl Drop for Session {
         // and every in-flight reference to this session have been retired.
         let result = caller::scoped(|| unsafe { (self.shutdown)(self.device.as_raw()) });
         if !succeeded(result) {
-            tracing::warn!(result, "DLSS neural rendering: openNR shutdown failed");
+            tracing::warn!(result, "DLSS neural rendering: direct shutdown failed");
         }
     }
 }
@@ -50,14 +50,8 @@ impl Session {
     pub(super) fn open(
         compat: &Compatibility,
         device: &ID3D12Device,
-        ngx: &Ngx,
+        caps: Parameters,
     ) -> Result<(Calls, Self), String> {
-        // A toggle can open a later session. Never force a direct init if
-        // the fresh NGX map now asks for a driver update.
-        let caps = Parameters::new(ngx)?;
-        if caps.probe().needs_update() {
-            return Err(UPDATE.into());
-        }
         let path: Vec<_> = compat
             .path
             .as_os_str()
@@ -65,7 +59,8 @@ impl Session {
             .chain(Some(0))
             .collect();
         compat.copy.recheck(&compat.path)?;
-        // SAFETY: absolute path to the still-pinned, hash-verified DLL. Its
+        // SAFETY: absolute path to the still-pinned, verified DLL (hash-pinned
+        // openNR, or NVIDIA's signature-checked model). Its
         // dependencies are system libraries. Do not search its directory,
         // the current directory, PATH or the executable's directory.
         let module = unsafe {
@@ -76,8 +71,8 @@ impl Session {
             )
         };
         if module.is_null() {
-            tracing::warn!(error = %std::io::Error::last_os_error(), "DLSS neural rendering: openNR load failed");
-            return Err("Cannot load openNR. Check Get Runtimes".into());
+            tracing::warn!(error = %std::io::Error::last_os_error(), "DLSS neural rendering: direct load failed");
+            return Err("Cannot load the direct DLSS model. Check Get Runtimes".into());
         }
         let library = Library(module as usize);
         let mut loaded = vec![0u16; 32768];
@@ -135,7 +130,7 @@ impl Session {
             return Err(UPDATE.into());
         }
         if !succeeded(result) {
-            return Err(format!("openNR init failed ({result:#x}). Check driver"));
+            return Err(format!("Direct DLSS init failed ({result:#x}). Check driver"));
         }
         Ok((
             calls,

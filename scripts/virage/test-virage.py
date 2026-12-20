@@ -1,5 +1,6 @@
 """Portable offline gates. The optional media cases exercise actual H.264 encoding."""
 import copy
+import csv
 import importlib
 import os
 from pathlib import Path
@@ -42,6 +43,25 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual((report["verdict"], report["exitCode"], len(report["payload"]["headlineDeltas"])),
                          (x["verdict"], x["exitCode"], x["headlineDeltas"]), report["checks"][-2:])
         self.assertIn(x["reason"], [c["id"] for c in report["checks"]])
+
+    def test_artifact_resolves_equivalent_root_spelling(self):
+        # Simulate Windows short-name expansion even on volumes without 8.3 names.
+        root = self.root / "private"
+        lane = root / "6"
+        lane.mkdir(parents=True)
+        evidence = lane / "evidence.json"
+        evidence.write_bytes(b"{}")
+        alias = lane / ".."
+        self.assertEqual(cmp.artifact(alias, evidence.resolve(), "A"),
+                         proof.reference(root, "6/evidence.json", "A"))
+
+    def test_artifact_rejects_file_outside_resolved_root(self):
+        lane = self.root / "private/6"
+        lane.mkdir(parents=True)
+        outside = self.root / "evidence.json"
+        outside.write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            cmp.artifact(lane / "..", outside, "A")
 
     def test_self(self):
         a, b = self.pair()
@@ -181,6 +201,204 @@ class OfflineTests(unittest.TestCase):
             proof.atomic(path / "effective.json", p["settings"])
             log.write_bytes(original)
             f.rehash(path, doc)
+
+    def write_intervals(self, path, ms):
+        """Replace the rain fixture's flight while keeping its seal and QPC summaries consistent."""
+        raw = proof.read(path / "run.json")
+        entry, = raw["passes"]
+        tick = start = entry["capture_start_qpc_ns"] // 1000
+        intervals = [x * 1000 for x in ms]
+        phases = {k: [] for k in cmp.PHASES}
+        last = None
+        with (path / "presents.csv").open("w", newline="") as a, (path / "frames.csv").open("w", newline="") as b:
+            presents, frames = csv.writer(a), csv.writer(b)
+            presents.writerow("qpc_ticks qpc_hz swap_chain sync_interval flags".split())
+            frames.writerow(cmp.FRAME_FIELDS.split())
+            for interval in [0] + intervals:
+                tick += interval
+                phase = cmp.PHASES[(tick - start) * 4 // (45 * f.HZ)]
+                presents.writerow([tick, f.HZ, "chain", 0, 0])
+                frames.writerow([(tick - start) / f.HZ, tick, f.HZ, "chain",
+                                 interval // 1000 if interval else "", 1, phase])
+                if last == phase:
+                    phases[phase].append(interval)
+                last = phase
+        raw["summary"] = f.summary(intervals)
+        entry["summary"] = dict(raw["summary"], phases={k: f.summary(v) for k, v in phases.items()})
+        proof.atomic(path / "run.json", raw)
+        f.rehash(path)
+
+    def test_pacing_order_and_faster_candidate(self):
+        a, b = self.pair()
+        alternating = [20, 60] * 560 + [20, 140]
+        self.write_intervals(a, sorted(alternating))
+        self.write_intervals(b, alternating)
+        approval = self.root / "review.json"
+        proof.atomic(approval, {})
+        for faster in (False, True):
+            if faster:
+                self.write_intervals(b, [10, 10] + alternating[1:])
+            with patch.object(review, "validate", return_value="pass"):
+                result = cmp.compare(a, b, approval)
+            self.assertEqual(result["verdict"], "PASS", result["reasons"])
+            leg, = result["payload"]["headlineDeltas"]
+            for key in ("p50", "p95", "p99", "count50", "count100"):
+                self.assertEqual(leg["baseline"][key], leg["candidate"][key])
+            self.assertEqual((leg["baseline"]["count50"], leg["baseline"]["count100"]), (561, 1))
+            if faster:
+                self.assertGreater(leg["candidate"]["fps"], leg["baseline"]["fps"])
+            else:
+                self.assertEqual(leg["baseline"]["fps"], leg["candidate"]["fps"])
+            obs, = [x["observed"] for x in result["checks"] if x["id"] == "PACING"]
+            self.assertFalse(obs["diagnosticOnly"])
+            self.assertCountEqual(obs["pacing_review_flags"], ["median_abs_delta_ms", "p95_abs_delta_ms", "jump_percent"])
+            for key in ("median_abs_delta_ms", "p95_abs_delta_ms"):
+                self.assertEqual((obs["baseline"][key], obs["candidate"][key]), (0, 40))
+            self.assertLess(obs["baseline"]["jump_percent"], 1)
+            self.assertGreater(obs["candidate"]["jump_percent"], 99)
+            self.assertEqual(obs["baseline"]["pairs"], len(alternating) - 1)
+
+        # Unsealed diagnostics must still appear by default, without qualifying as release evidence.
+        for path in (a, b):
+            (path / "evidence.json").unlink()
+        cli = subprocess.run([sys.executable, "-I", "-B", cmp.__file__, a, b], capture_output=True)
+        self.assertEqual(cli.returncode, 2)
+        self.assertIn(b"REVIEW:", cli.stderr)
+        self.assertIn(b"baseline median 0.00 ms", cli.stderr)
+        self.assertIn(b"candidate median 40.00 ms", cli.stderr)
+        doc = proof.loads(cli.stdout)
+        self.assertFalse(doc["payload"]["headlineDeltas"])
+        observed, = [x["observed"] for x in doc["checks"] if x["id"] == "PACING"]
+        self.assertEqual(observed, dict(obs, diagnosticOnly=True))
+
+    def test_pacing_boundaries(self):
+        entry = dict(index=1, name="route", status="complete")
+        def row(ms, key="A", number="1", phase="flight"):
+            return ["", "", "", key, str(ms), number, phase]
+        for gap in (row(30, "B"), row(30, number="2"), row(30, phase="warmup"), row(30, phase="setup"),
+                    row(""), [], row("bad"), row("NaN"), row("inf"), row(-1), row(0), row(30, "")):
+            with self.subTest(gap=gap):
+                frames = [row(10), row(11), gap, row(40), row(41)]
+                for chain in ("A", None):
+                    data = cmp.pacing_pass(entry, frames, None, chain)["flight"]
+                    self.assertEqual((data["pairs"], data["p95_abs_delta_ms"], data["jumps_gt_10_ms"]), (2, 1, 0))
+        for frames in ([], [row(10)], [row(10), row(""), row(40)], [row(10), row(40, "B")]):
+            data = cmp.pacing_pass(entry, frames, None, None)["flight"]
+            self.assertEqual(data["status"], "unavailable")
+            self.assertNotIn("jump_percent", data)
+        data = cmp.pacing_pass(entry, [row("9.1"), row("19.1"), row("29.1001")], None, None)["flight"]
+        self.assertEqual((data["pairs"], data["jumps_gt_10_ms"]), (2, 1))
+        self.assertAlmostEqual(data["p95_abs_delta_ms"], 10.000095)
+
+    def test_pacing_flight_clock_and_deleted_row(self):
+        entry = dict(index=2, name="city-cpu-night", status="complete", capture_start_qpc_ns=80_000_000_000)
+        def row(offset, interval):
+            return [str(70 + offset / 1000), str(80000 + offset), "1000", "A", str(interval), "2", "flight"]
+        frames = [row(9990, 50), row(10000, 10), row(10025, 25), row(29990, 40), row(30000, 10)]
+        def collect():
+            return cmp.pacing_pass(entry, frames, 10_000_000_000, "A")
+        data = collect()
+        # No pair across the deleted middle rows or either edge of [10, 30).
+        self.assertEqual((data["flight"]["status"], data["flight"]["pairs"]), ("incomplete", 3))
+        self.assertEqual((data["10-30s"]["pairs"], data["10-30s"]["median_abs_delta_ms"]), (1, 15))
+        for frame in frames:
+            frame[1:3] = ["", ""]
+        self.assertEqual(collect(), data)
+        for frame in frames:
+            frame[0] = ""
+        self.assertEqual(collect()["10-30s"]["status"], "unavailable")
+
+    def test_pacing_truncated_and_contaminated_passes(self):
+        def recording(name, status, intervals, run_status="complete"):
+            path = self.root / name
+            path.mkdir()
+            start = 1_000_000_000
+            entry = dict(index=1, name="city-cpu-night", status=status, summary=dict(samples=len(intervals)),
+                         capture_start_qpc_ns=start, capture_end_qpc_ns=start + (sum(intervals) + 1) * 1_000_000)
+            proof.atomic(path / "run.json", dict(status=run_status, passes=[entry], summary=dict(swap_chain="A")))
+            with (path / "frames.csv").open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(cmp.FRAME_FIELDS.split())
+                tick = start // 1_000_000
+                for ms in intervals:
+                    tick += ms
+                    writer.writerow(["", tick, 1000, "A", ms, 1, "flight"])
+            return path
+
+        baseline = recording("baseline", "complete", [20] * 1600)
+        # A crash at 20 s leaves a matching summary and enough alternating pairs to trigger every flag.
+        for status, run_status, repeats in (("failed", "failed", 500), ("cancelled", "cancelled", 800),
+                                            ("contaminated", "complete", 800), ("complete", "contaminated", 800)):
+            with self.subTest(status=status, run_status=run_status):
+                candidate = recording(status, status, [10, 30] * repeats, run_status)
+                result = cmp.compare(baseline, candidate)
+                checks = [c for c in result["checks"] if c["id"] == "PACING"]
+                self.assertEqual([c["observed"]["window"] for c in checks], ["flight", "10-30s"])
+                for check in checks:
+                    obs = check["observed"]
+                    self.assertEqual(obs["baseline"]["status"], "available")
+                    self.assertEqual(obs["candidate"]["status"], "incomplete")
+                    self.assertEqual(obs["candidate"]["jump_percent"], 100)
+                    self.assertEqual(check["status"], "unverified")
+                    self.assertFalse(obs["pacing_review_flags"])
+
+    def test_pacing_heavy_window_requires_both_edges(self):
+        entry = dict(index=1, name="city-cpu-night", status="complete", capture_start_qpc_ns=1_000_000_000)
+        for first, last, expected in ((10250, 29750, "available"), (10251, 29750, "incomplete"),
+                                      (10250, 29749, "incomplete")):
+            with self.subTest(first=first, last=last):
+                ticks = [first, *range(10500, 29750, 250), last]
+                frames = [["", str(t + 1000), "1000", "A", str(t - prev), "1", "flight"]
+                          for prev, t in zip([10000] + ticks, ticks)]
+                data = cmp.pacing_pass(entry, frames, None, "A")
+                self.assertEqual(data["flight"]["status"], "available")
+                self.assertEqual(data["10-30s"]["status"], expected)
+
+    def test_missing_pacing_cli(self):
+        a, b = self.pair("vodka-gate")
+        out = self.root / "comparison.json"
+        for content in (None, b"invalid", b"\xff"):
+            path = b / "frames.csv"
+            if content is None:
+                path.unlink()
+            else:
+                path.write_bytes(content)
+            cli = subprocess.run([sys.executable, "-B", cmp.__file__, a, b, "--json-out", out], capture_output=True)
+            self.assertEqual((cli.returncode, cli.stdout), (2, b""))
+            self.assertEqual(cli.stderr.count(b"candidate unavailable"), 3)
+            report = proof.read(out)
+            observed = [c["observed"] for c in report["checks"] if c["id"] == "PACING"]
+            self.assertEqual([x["route"] for x in observed], ["jason-house", "vice-city-downtown-1", "fast-drive"])
+            for item in observed:
+                self.assertEqual(item["baseline"]["status"], "available")
+                self.assertEqual(item["candidate"]["status"], "unavailable")
+                self.assertNotIn("pairs", item["candidate"])
+                self.assertFalse(item["pacing_review_flags"])
+
+    def test_city_missing_clocks_and_both_files_missing(self):
+        paths = self.pair()
+        for path in paths:
+            raw = proof.read(path / "run.json")
+            raw["passes"][0].update(name="city-cpu-night", summary={"samples": 3})
+            proof.atomic(path / "run.json", raw)
+            (path / "frames.csv").write_text("swap_chain,frametime_ms,pass,phase\n"
+                                             "chain,10,1,flight\nchain,25,1,flight\nchain,10,1,quarter\n")
+        for missing in (False, True):
+            if missing:
+                for path in paths:
+                    (path / "frames.csv").unlink()
+            cli = subprocess.run([sys.executable, "-B", cmp.__file__, *paths], capture_output=True)
+            self.assertEqual(cli.returncode, 2)
+            flight, heavy = [x["observed"] for x in proof.loads(cli.stdout)["checks"] if x["id"] == "PACING"]
+            self.assertIn(b"city-cpu-night/10-30s", cli.stderr)
+            self.assertEqual(cli.stderr.count(b"unavailable"), 4 if missing else 2)
+            for side in ("baseline", "candidate"):
+                self.assertEqual(heavy[side]["status"], "unavailable")
+                self.assertNotIn("jump_percent", heavy[side])
+                if missing:
+                    self.assertEqual(flight[side]["status"], "unavailable")
+                else:
+                    self.assertEqual(flight[side]["pairs"], 2)
 
     def test_hitch(self):
         a, b = [f.run(self.root / role, n, role, track="vodka-gate", hitches=count)

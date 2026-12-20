@@ -5,6 +5,7 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -79,6 +80,8 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> reactive_in : register(t6);
+Texture2D<float> transparency_in : register(t7);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -129,10 +132,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
     if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        float bias;
+        if ((flags & 4u) != 0u) {
+            bias = saturate(reactive_in[id.xy]);
+        } else {
+            float3 c = color_in[id.xy].rgb;
+            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+            bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        }
+        if ((flags & 8u) != 0u) {
+            bias = max(bias, saturate(transparency_in[id.xy]));
+        }
+        reactive_out[id.xy] = bias;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -156,6 +168,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
+    // Match the title's material mask F0 decode: x^2 * (2 - x^2).
     specular = x2 * (2.0 - x2);
 #endif
     float n_dot_v = nov;
@@ -175,8 +188,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The 32-bit root constants at `b0`.
 const CONSTANTS: u32 = 16;
-/// The table's shader resource views, `t0..t5`, from its start.
-const SRVS: u32 = 6;
+/// The table's shader resource views, `t0..t7`, from its start.
+const SRVS: u32 = 8;
 /// The table's unordered access views, `u0..u4`, after the SRVs.
 const UAVS: u32 = 5;
 
@@ -245,10 +258,47 @@ impl Made {
     }
 }
 
+/// Something made once on a thread of its own, for callers that must not
+/// wait for it. The conversion pass is first asked for on one of the title's
+/// threads, and the driver can take longer to make its pipeline than the
+/// title's watchdog (30 s) allows.
+struct Behind<T> {
+    asked: AtomicBool,
+    made: OnceLock<Result<T, String>>,
+}
+
+impl<T: Send + Sync + 'static> Behind<T> {
+    const fn new() -> Behind<T> {
+        Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
+    }
+
+    /// What `make` made, or why it failed (a panic is a failure too); `None`
+    /// until it is done. The first call starts it, and no call waits for it.
+    fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
+        if let Some(made) = self.made.get() {
+            return Some(made);
+        }
+        if !self.asked.swap(true, Ordering::Relaxed)
+            && let Err(e) = crate::pipeline::worker_builder()
+                .name("larp-rr-convert".into())
+                .spawn(move || {
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+                    _ = self.made.set(made.unwrap_or_else(|_| Err("panicked while being made".to_owned())));
+                })
+        {
+            _ = self.made.set(Err(format!("no thread to make it on: {e}")));
+        }
+        None
+    }
+}
+
+/// The pass for `kinds`. An error until it is made, so DLSS SR upscales
+/// meanwhile ([`super::gather`]).
 fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
-    static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let entry = MADE.get_or_init(|| {
-        let res = Made::new(device, kinds).map(|m| (kinds, m));
+    static MADE: Behind<(Kinds, Made)> = Behind::new();
+    let device = device.clone();
+    let entry = MADE.get(move || {
+        let res = Made::new(&device, kinds).map(|m| (kinds, m));
         match &res {
             Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
             Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
@@ -256,9 +306,10 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
         res
     });
     match entry {
-        Ok((k, m)) if *k == kinds => Ok(m),
-        Ok((k, _)) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
-        Err(why) => Err(why.clone()),
+        None => Err("G-buffer conversion pass still being made".to_owned()),
+        Some(Ok((k, m))) if *k == kinds => Ok(m),
+        Some(Ok((k, _))) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
+        Some(Err(why)) => Err(why.clone()),
     }
 }
 
@@ -273,8 +324,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// A ring slot holds the entire descriptor table.
+const VIEWS: u32 = SRVS + UAVS;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -529,6 +580,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    masks: &crate::dlss::RrMasks,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -550,6 +602,10 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        for (i, mask) in masks.iter().enumerate() {
+            let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
+            device.CreateShaderResourceView(resource, Some(&srv(format)), at(6 + i));
+        }
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
@@ -565,9 +621,12 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; CONSTANTS as usize] {
+fn constants(
+    render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool, masks: [bool; 2],
+) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1)
+        | (u32::from(reactive && masks[0]) << 2) | (u32::from(reactive && masks[1]) << 3);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -600,8 +659,12 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let masks = crate::dlss::take_rr_masks();
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &masks, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some(), masks.each_ref().map(Option::is_some));
+    for (texture, _) in masks.iter().flatten() {
+        list.keep(texture);
+    }
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -609,6 +672,8 @@ pub(super) fn record(
 
     let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
+    // Drain the title masks' transitions before this pass reads them.
+    list.flush_pending_barriers();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
@@ -626,6 +691,39 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_conversion_pass_is_made_behind_and_never_waited_for() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static SLOT: Behind<u32> = Behind::new();
+        let (release, held) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        // A driver that answers only once the caller has gone on: a caller
+        // that waited for it would time out here.
+        let first = SLOT.get(move || {
+            done.send(held.recv_timeout(Duration::from_secs(5)).is_ok()).unwrap();
+            Ok(7)
+        });
+        assert!(first.is_none(), "nothing is made yet");
+        // Asked again meanwhile: not made twice, not waited for.
+        assert!(SLOT.get(|| panic!("made twice")).is_none());
+        release.send(()).unwrap();
+        assert!(finished.recv().unwrap(), "the first caller waited for the pass");
+        assert_eq!(SLOT.made.wait(), &Ok(7));
+        assert_eq!(SLOT.get(|| panic!("made twice")), Some(&Ok(7)));
+
+        // A failure is kept, not tried again every frame.
+        static FAILED: Behind<u32> = Behind::new();
+        assert!(FAILED.get(|| Err("refused".to_owned())).is_none());
+        assert_eq!(FAILED.made.wait(), &Err("refused".to_owned()));
+        assert_eq!(FAILED.get(|| panic!("made twice")), Some(&Err("refused".to_owned())));
+
+        // A panic is told like a failure, not left "still being made".
+        static PANICKED: Behind<u32> = Behind::new();
+        assert!(PANICKED.get(|| panic!("on purpose")).is_none());
+        assert_eq!(PANICKED.made.wait(), &Err("panicked while being made".to_owned()));
+    }
 
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
@@ -697,6 +795,31 @@ mod tests {
     }
 
     #[test]
+    fn mask_combine_uses_independent_inputs_only_with_a_reactive_output() {
+        for (masks, flags) in [([false, false], 2), ([true, false], 6), ([false, true], 10), ([true, true], 14)] {
+            assert_eq!(constants([1280, 720], None, false, true, masks)[15], flags);
+            assert_eq!(constants([1280, 720], None, true, false, masks)[15], 1);
+        }
+    }
+
+    #[test]
+    fn specular_decode_matches_material_masks() {
+        assert!(SOURCE.contains("float3 x2 = specular * specular;"));
+        assert!(SOURCE.contains("specular = x2 * (2.0 - x2);"));
+    }
+
+    #[test]
+    fn mask_combine_uses_luminance_only_without_a_title_mask() {
+        let title = block_after("if ((flags & 4u) != 0u) {");
+        assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
+        let fallback = block_after("} else {");
+        assert!(fallback.contains("color_in[id.xy]"));
+        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85;"));
+        let glass = block_after("if ((flags & 8u) != 0u) {");
+        assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
+    }
+
+    #[test]
     fn oct24_extracts_x_from_low_12_bits_and_y_from_high_12_bits() {
         assert!(SOURCE.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
         let decode = |gba: [u8; 3]| -> [f32; 3] {
@@ -729,18 +852,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_thirteen_views_a_slot() {
+        assert_eq!(VIEWS, 13);
+        assert_eq!(ring_descriptors(RING_SLOTS), 13 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 26 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 13 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 13 * 32);
     }
 
     #[test]

@@ -30,6 +30,14 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Snapshot the executable's bounds before suspending any thread. Never
+/// block a stall report on a thread holding the image list lock.
+pub(crate) fn title_bounds() -> Option<(usize, usize)> {
+    let images = IMAGES.try_lock().ok()?;
+    let image = &images.iter().find(|m| !m.image.info().is_dll())?.image;
+    Some((image.base(), image.info().size_of_image as usize))
+}
+
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };

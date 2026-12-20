@@ -122,6 +122,12 @@ function isPlaying(): boolean {
   return !!state.process?.active && state.process.kind === 'play'
 }
 
+export function gameFileWarning(): string {
+  return state.setupChecks.some(check => check.id === 'gamefiles' && check.status === 'bad')
+    ? [t('Game files'), t('Fix needed')].join(' · ')
+    : ''
+}
+
 function playHeading(): [string, string] {
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
   if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
@@ -133,6 +139,8 @@ function playHeading(): [string, string] {
   if (state.process?.crash) {
     return [t('The game closed unexpectedly'), '']
   }
+  const warning = firstRunReady() && gameFileWarning()
+  if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const gpu = compactGpuName(state.hardware?.gpu)
   const vram = state.hardware?.vramBytes
   return [firstRunReady() ? t('Ready to play') : firstRunPlayHint(), vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
@@ -141,7 +149,7 @@ function playHeading(): [string, string] {
 function renderFactsBarInner(): string {
   const { recommended, pending, verified } = selectedRuntimes()
   const checked = state.runtimesChecked && !!recommended.length
-  const gameProblem = state.setupChecks.some(check => check.id === 'gamefiles' && check.status === 'bad')
+  const gameProblem = gameFileWarning()
   const preparing = state.process?.active && state.process.kind === 'shaders'
   const ready = shadersReady()
   const fact = (id: string, status: 'ok' | 'warn' | 'idle', label: string, detail: string, action: string, button: string): string => `

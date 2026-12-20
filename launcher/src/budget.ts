@@ -41,6 +41,8 @@ function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Val
     frameGenerator: v.frame_generator ?? 'default', textureDetail: v.texture_detail ?? 'default',
     frameWarp: v.frame_warp ?? 'default', neuralRendering: v.neural_rendering ?? 'default',
     neuralRenderingScale: v.neural_rendering_scale ?? 'default',
+    neuralRenderingPasses: v.neural_rendering_passes === '2x' || v.neural_rendering_passes === '3x'
+      ? v.neural_rendering_passes : '1x',
     bvhQuality: v.bvh_quality ?? 'default', vehicleMaxTextureQuality: v.vehicle_max_texture_quality ?? 'default',
     proDetail: launch.console === 'series-x' && v.bvh_quality === 'ultra' && v.vehicle_max_texture_quality === 'ultra',
   }
@@ -133,8 +135,11 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     m.rr[tier] - (s.dlssInt8 !== 'off' ? m.int8_discount : 0) + extra, 'experimental')
   if (nvidia && enabled && s.neuralRendering === 'on' && !linux) {
     const nr = ['25%', '50%', '75%'].includes(s.neuralRenderingScale) ? parseInt(s.neuralRenderingScale) / 100 : 1
+    const work = pixels * nr * nr
+    const passes = (hw?.vramBytes ?? 0) > 8 * 2 ** 30 ? parseInt(s.neuralRenderingPasses) : 1
+    const ping = passes > 1 ? Math.ceil(work * 4 / 2 ** 20) : 0
     add('neural_rendering', 'Neural Rendering',
-      m.neural_base + round(m.neural_rate * (out / (m.output_pixels / 1e6)) * nr * nr), 'experimental')
+      passes * (m.neural_base + round(m.neural_rate * (work / m.output_pixels))) + ping, 'experimental')
   }
   // An imported DLSS preference falls back to FSR without changing the saved signature.
   const fallback = !nvidia && s.frameGenerator === 'dlss'
@@ -181,7 +186,7 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
   const measureCurrent = () => measure(hw, launch, values, !!config.linux, observed?.medianBudgetMb ?? 0)
   const fit = measureCurrent()
   if (observed && Object.entries(signatureFields(hw, launch, values)).every(([key, value]) =>
-    observed[key as keyof VramObserved] === value)) fit.observed = observed
+    (key === 'neuralRenderingPasses' ? observed.neuralRenderingPasses ?? '1x' : observed[key as keyof VramObserved]) === value)) fit.observed = observed
   let current = fit
   for (const [key, value] of trims) {
     if (current.verdict === 'fits') break

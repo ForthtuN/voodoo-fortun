@@ -92,6 +92,12 @@ export function backendText(source: string): string {
     const reason = download[3] ? t('HTTP error {0}.', download[3]) : t(download[2])
     return t('Could not download {0}. {1}', download[1], reason)
   }
+  const missingReport = /^(.+)\. Open the run folder to inspect runner-errors\.log\.$/s.exec(source)
+  if (missingReport) {
+    const failure = /^VIrage failed \((.+)\)$/.exec(missingReport[1])
+    const detail = failure ? t('VIrage failed ({0})', failure[1]) : t(missingReport[1])
+    return t('{0}. Open the run folder to inspect runner-errors.log.', detail)
+  }
   let text = t(source)
   for (const [pattern, template] of formattedMessages) {
     text = text.replace(pattern, (_full, ...args: unknown[]) => {

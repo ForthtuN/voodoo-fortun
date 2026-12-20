@@ -176,4 +176,76 @@ mod tests {
         assert!(desktop_entry(Path::new("/games/a\nExec=other")).is_err());
         assert!(desktop_entry(Path::new("/games/a=b")).is_err());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_inspect_and_remove_happy_path_cleans_up_staging_dir() {
+        let desktop = tempfile::tempdir().unwrap();
+        let exe = desktop.path().join("vodka-launcher");
+        let path = desktop.path().join(NAME);
+        write(&path, &exe, Entry::QuickPlay).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Overwriting an existing non-executable shortcut must restore 0o755.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write(&path, &exe, Entry::QuickPlay).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(matches!(
+            inspect(&path, &exe).unwrap(),
+            Some(Entry::QuickPlay)
+        ));
+        assert!(
+            inspect(&path, &desktop.path().join("other-launcher"))
+                .unwrap()
+                .is_none()
+        );
+
+        let original = same_file::Handle::from_path(&path).unwrap();
+        remove(&path, &exe, &original, || {}).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(desktop.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_restores_modified_shortcut_without_leaking_staging_dir() {
+        let desktop = tempfile::tempdir().unwrap();
+        let exe = desktop.path().join("vodka-launcher");
+        let path = desktop.path().join(NAME);
+        write(&path, &exe, Entry::QuickPlay).unwrap();
+        let modified = b"[Desktop Entry]\nName=Custom\n";
+        fs::write(&path, modified).unwrap();
+        assert!(inspect(&path, &exe).unwrap().is_none());
+        let original = same_file::Handle::from_path(&path).unwrap();
+
+        let err = remove(&path, &exe, &original, || {}).unwrap_err();
+        assert!(err.to_string().contains("could not be removed"), "{err}");
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string().contains("desktop shortcut changed")),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), modified);
+        let entries: Vec<_> = fs::read_dir(desktop.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(NAME)]);
+    }
+
+    #[test]
+    fn escapes_backslash_and_backtick_and_rejects_cr_and_tab() {
+        let entry = desktop_entry(Path::new(r"/games/a\b/`cmd`/vodka")).unwrap();
+        assert!(entry.contains(r#"Exec="/games/a\\\\b/\\`cmd\\`/vodka" --play"#));
+        assert!(entry.contains(r"Path=/games/a\\b/`cmd`"));
+        for bad in ["/games/a\rb/vodka", "/games/a\tb/vodka"] {
+            let err = desktop_entry(Path::new(bad)).unwrap_err().to_string();
+            assert!(err.contains("unsupported by desktop shortcuts"), "{err}");
+        }
+    }
 }

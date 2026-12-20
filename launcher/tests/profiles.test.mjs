@@ -16,6 +16,7 @@ function fixture() {
   const launch = { vsync: false, mfgUnlocker: '' }
   const select = { value: 'Next' }
   const app = {
+    syncDropdowns() {}, dropdownTarget: field => field,
     calls, select, boot: { defaultLaunch: { ...launch }, platform: {} },
     config: { activeProfile: 'Default', profiles: { 'profile 1': {} }, launch, paths: { dataDir: 'data' } },
     pendingSettingWrites: {}, values: {}, settingsRequest: 0, savingCount: 0,

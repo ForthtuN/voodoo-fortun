@@ -686,10 +686,15 @@ fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),
     };
-    let manifest = dir
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+    let mut title = dir
+        .map(|dir| {
+            crate::run::load_title(dir, || {
+                let exe = std::fs::File::open(dir.join("game_scarlett_master.exe")).ok()?;
+                let hash = blake3::Hasher::new().update_reader(exe).ok()?.finalize();
+                larp_game::identify(&hash.to_hex())
+            })
+        })
         .unwrap_or_default();
-    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
     title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
     title.settings_file()
 }
@@ -1514,6 +1519,10 @@ mod tests {
         assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir)), expected);
         assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")]), expected);
         std::fs::remove_file(manifest)?;
+        let fallback = dir.join("MicrosoftGame.Config.txt");
+        std::fs::write(&fallback, "<Game><TitleId>00ab4321</TitleId></Game>")?;
+        assert_eq!(settings_path(&cfg, &[]), expected);
+        std::fs::remove_file(fallback)?;
         assert_eq!(settings_path(&cfg, &[]), cfg.data_dir.join("00000000/settings.ini"));
         assert!(!cfg.data_dir.exists());
         std::fs::remove_dir(dir)

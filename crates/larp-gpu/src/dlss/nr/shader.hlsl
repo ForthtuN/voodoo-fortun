@@ -32,7 +32,7 @@ cbuffer Params : register(b0) {
     uint g_work_h;
     float g_white;     // HDR10: the nits that are 1.0 (paper white)
     float g_max_ratio; // HDR10: the most a pixel's light is raised
-    float g_pad0;
+    float g_mix;       // blend between original (0) and model result (1)
     float g_pad1;
 };
 
@@ -50,33 +50,6 @@ static const float K = 0.05;
 
 float3 finite_or_zero(float3 v) {
     return float3(isfinite(v.x) ? v.x : 0.0, isfinite(v.y) ? v.y : 0.0, isfinite(v.z) ? v.z : 0.0);
-}
-
-float3 srgb_to_linear(float3 v) {
-    v = saturate(v);
-    return lerp(v / 12.92, pow((v + 0.055) / 1.055, 2.4), step(0.04045, v));
-}
-
-float3 linear_to_srgb(float3 v) {
-    v = saturate(v);
-    return lerp(v * 12.92, 1.055 * pow(max(v, 1e-8), 1.0 / 2.4) - 0.055, step(0.0031308, v));
-}
-
-// SMPTE ST 2084.
-static const float PQ_M1 = 0.1593017578125;
-static const float PQ_M2 = 78.84375;
-static const float PQ_C1 = 0.8359375;
-static const float PQ_C2 = 18.8515625;
-static const float PQ_C3 = 18.6875;
-
-float3 pq_to_nits(float3 e) {
-    float3 p = pow(saturate(e), 1.0 / PQ_M2);
-    return 10000.0 * pow(max(p - PQ_C1, 0.0) / max(PQ_C2 - PQ_C3 * p, 1e-6), 1.0 / PQ_M1);
-}
-
-float3 nits_to_pq(float3 nits) {
-    float3 y = pow(saturate(nits / 10000.0), PQ_M1);
-    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
 }
 
 float3 bt2020_to_bt709(float3 c) {
@@ -171,6 +144,10 @@ void resolve_pass(uint2 tid) {
         if (now > most) {
             result *= most / now;
         }
+    }
+    float mix_k = saturate(g_mix);
+    if (mix_k < 1.0) {
+        result = lerp(before, result, mix_k);
     }
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);

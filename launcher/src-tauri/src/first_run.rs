@@ -10,6 +10,9 @@ use crate::config;
 use crate::{Reply, reply};
 use quick_xml::{Reader, events::Event};
 
+#[path = "../../../crates/larp-game/src/manifest.rs"]
+mod manifest;
+
 // Called under the settings lock before Config::load can migrate a saved config.
 // A broken link or an unreadable config is not a new installation.
 pub fn no_config(path: &Path) -> bool {
@@ -64,10 +67,7 @@ fn image_version(path: &Path) -> Option<String> {
 }
 
 fn manifest_version(path: &Path) -> Option<String> {
-    let file = path.join("MicrosoftGame.Config");
-    if !file.is_file() {
-        return None;
-    }
+    let file = manifest::find_title_manifest(path)?;
     // Only read the package identity near the start of the manifest.
     let mut reader = Reader::from_reader(BufReader::new(File::open(file).ok()?.take(256 * 1024)));
     let mut buffer = Vec::new();
@@ -95,6 +95,24 @@ fn manifest_version(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Config, Launcher, load_bootstrap};
+
+    #[test]
+    fn manifest_names_are_case_insensitive_and_config_wins_over_txt() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for name in ["MicrosoftGame.Config.txt", "MICROSOFTGAME.CONFIG.TXT"] {
+            let fallback = dir.join(name);
+            fs::write(&fallback, r#"<Game><Identity Version="1.2.3.4"/></Game>"#).unwrap();
+            assert_eq!(manifest_version(dir).as_deref(), Some("1.2.3.4"));
+            for name in ["MicrosoftGame.Config", "MicrosoftGame.config", "mICROSOFTgame.CONFIG"] {
+                let primary = dir.join(name);
+                fs::write(&primary, r#"<Game><Identity Version="5.6.7.8"/></Game>"#).unwrap();
+                assert_eq!(manifest_version(dir).as_deref(), Some("5.6.7.8"));
+                fs::remove_file(primary).unwrap();
+            }
+            fs::remove_file(fallback).unwrap();
+        }
+    }
 
     #[test]
     fn only_a_missing_configuration_is_first_run() {

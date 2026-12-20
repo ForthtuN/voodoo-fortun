@@ -435,7 +435,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         isType2  = (gbufType == 2u);
         uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
 
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        // The title squares first: x^2 * (2 - x^2), not x^2 * (2 - x).
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
         Nwet           = decode_oct24(gb1.xyz);

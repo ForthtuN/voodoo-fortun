@@ -39,10 +39,8 @@ pub(crate) fn vram_settings((w, h): (u32, u32)) -> Option<Settings> {
     s.dlss_int8 = std::env::var("LARP_DLSS_INT8").unwrap_or_else(|_| "off".into());
     s.card_budget = ASKED.load(Relaxed) >> 20;
     s.stream_budget = crate::pager::requested_budget_mb();
-    s.kept_mips_mb = std::env::var("LARP_KEPT_MIPS_MB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_default();
+    // Keep the existing zero sentinel for both auto and explicitly disabled.
+    s.kept_mips_mb = crate::mips::kept_cap().unwrap_or_default() >> 20;
     Some(s)
 }
 
@@ -199,6 +197,28 @@ fn save(path: &Path, record: &VramObserved) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_mib_matches_the_runtime_cap() {
+        // The cap and settings source are process-wide OnceLocks.
+        const CHILD: &str = "VODKA_TEST_OBSERVED_MIB";
+        if let Ok(expected) = std::env::var(CHILD) {
+            observe_settings(Path::new("settings.ini"), || Some(BTreeMap::new()));
+            let settings = vram_settings((1920, 1080)).unwrap();
+            assert_eq!(settings.kept_mips_mb, expected.parse::<u64>().unwrap());
+            return;
+        }
+        for (value, expected) in [(" 512 ", "512"), ("17592186044416", "0")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cardmem::observed::tests::observed_mib_matches_the_runtime_cap"])
+                .env("LARP_KEPT_MIPS_MB", value)
+                .env(CHILD, expected)
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && report.contains("1 passed"), "{report}");
+        }
+    }
 
     #[test]
     fn world_windows_keep_peaks_and_reset_on_a_live_change() {

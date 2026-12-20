@@ -1220,6 +1220,121 @@ fn reset_recording(this: This, pipeline: This) -> HRESULT {
     S_OK
 }
 
+impl Recorded {
+    /// Whether the recording is one host list no submission has taken, with
+    /// no wait for a memory value before or in it, no part ended at a
+    /// bottom-of-pipe write and no wait for earlier work: what another title
+    /// recording may follow in (a carrier, `crate::host::carriers_on`). A
+    /// list cut into parts, held at a wait or run again by a repeat is the
+    /// queue's to order, list by list.
+    fn whole(&self) -> bool {
+        !self.taken && self.earlier.is_empty() && self.gate.is_empty() && self.syncs == 0
+    }
+}
+
+/// [`reset`] of the list of ours `this` for a title recording that follows
+/// another one in the same open host list (a carrier): the host list is not
+/// reset and keeps what it holds, the title's state is as after its reset
+/// (`crate::draw::State::begin_segment`). The upload blocks of the
+/// recordings before stay with the list: its commands name them.
+///
+/// Only [`thin`] calls it, for a recording it placed behind another
+/// ([`claim_tail`], [`carrier_goes_on`]).
+fn reset_segment(this: This, pipeline: This) {
+    let _zone = larp_tracy::zone!("list: reset");
+    // SAFETY: the one translator of the carrier, between two recordings.
+    let list = unsafe { recording(this) };
+    debug_assert!(list.whole() && !list.pristine);
+    list.closed = false;
+    with_back_state(list, |host, state| {
+        host.begin_segment();
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.begin_segment(host, pipeline);
+    });
+}
+
+/// [`close`] of the list of ours `this` where another title recording
+/// follows in the same host list: the host list stays open
+/// (`crate::host::HostList::end_segment`).
+///
+/// What the recording owes before a close is settled here, as at a close:
+/// the heap's pass names a heap of the title's that only this recording
+/// keeps from being released, and the stream lets go of it once its `CLOSE`
+/// is translated.
+fn close_segment(this: This) {
+    let _zone = larp_tracy::zone!("list: close");
+    // SAFETY: the one translator of the carrier, at a recording's end.
+    let list = unsafe { recording(this) };
+    if let Some(host) = list.host.as_ref() {
+        list.state.settle_before_close(host);
+        debug_assert_eq!(list.state.heap_pass_owed, 0);
+        host.end_segment();
+    }
+}
+
+/// [`close`] of the list of ours `this` for a recording translated before
+/// its submission came: its host list may stay open for the recordings that
+/// follow it there (`crate::host::HostList::close_tail`).
+fn close_tail(this: This) {
+    let _zone = larp_tracy::zone!("list: close");
+    // SAFETY: the one translator of the recording, at its end.
+    let list = unsafe { recording(this) };
+    if let Some(host) = list.host.as_ref() {
+        list.state.settle_before_close(host);
+        host.close_tail(list.whole());
+        list.closed = true;
+    }
+}
+
+/// Whether the list of ours `this`, translated to its end, was left open
+/// for the recordings after it ([`close_tail`]) and may take one: then
+/// whether it is a compute list.
+fn tail_open(this: This) -> Option<bool> {
+    let list = locked_recording(this);
+    let host = list.host.as_ref()?;
+    (list.closed && list.whole() && host.tail_open()).then_some(list.compute)
+}
+
+/// Takes the open end of the list of ours `this` ([`tail_open`]) for the
+/// recording that follows it in its submission. False, with nothing done,
+/// if it cannot be had any more.
+fn claim_tail(this: This) -> bool {
+    let mut list = locked_recording(this);
+    let claimed = list.closed && list.whole() && list.host.as_ref().is_some_and(|host| host.claim_tail());
+    if claimed {
+        list.closed = false;
+    }
+    claimed
+}
+
+/// Whether the recording just ended in the list of ours `this`
+/// ([`close_segment`]) left it as a carrier is: one open host list, with no
+/// part cut off and no wait. A wait or a write another queue waits for that
+/// was not seen when the recordings were placed parts them here.
+fn carrier_goes_on(this: This) -> bool {
+    // With no host device there is no host list to have ended: only the
+    // tests' lists of ours, which go on as far as the recording lets them.
+    const HOSTLESS: bool = cfg!(test);
+    // SAFETY: the one translator of the carrier, between two recordings.
+    let list = unsafe { recording(this) };
+    list.whole() && list.host.as_ref().map_or(HOSTLESS, |host| host.carries_on())
+}
+
+/// Closes the host list of the list of ours `this` if it was left open
+/// ([`close_tail`]) and nothing followed in it. Whether it was.
+fn seal_tail(this: This) -> bool {
+    let host = locked_recording(this).host.clone();
+    host.is_some_and(|host| host.seal_tail())
+}
+
+/// Closes the host list of the list of ours `this` if it was left open,
+/// whatever keeps lists open for the queue ([`seal_tail`] does not with
+/// `LARP_DEFER_CLOSE`). Whether it was.
+fn close_left_open(this: This) -> bool {
+    let host = locked_recording(this).host.clone();
+    host.is_some_and(|host| host.close_left_open())
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -1936,6 +2051,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (recording_host(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    copy.note_drawn();
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
@@ -3010,6 +3126,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn always_met() -> Self {
+        Self { address: 0, comparison: 8, reference: 0, mask: None }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -3385,8 +3506,11 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
-pub use thin::{set_stream_topology, update_dstorage_pressure};
-pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
+pub use thin::{
+    background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
+    update_dstorage_pressure,
+};
+pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
@@ -3406,9 +3530,18 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 }
 
 /// The lists to run for a submission of the title's `lists`: with calls
-/// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
+/// written down, the lists of ours they were translated into (waited for),
+/// and the submission's hold on their recordings, to be kept until those
+/// lists are taken from them ([`detach`], [`detach_parts`]).
+pub(crate) fn thin_submitted(lists: &[This]) -> (Vec<This>, thin::Placing) {
+    thin::submitted_held(lists)
+}
+
+/// A submission's turn among the others, taken before its lists are given
+/// to `crate::queue::ThinBatch::defer` and kept until it is in the line of
+/// submissions that are finished one after the other (`thin::Order`).
+pub(crate) fn thin_order() -> thin::Order {
+    thin::order()
 }
 
 /// Before the title rewrites a global block's table (the caller lets one
@@ -3433,6 +3566,13 @@ pub(crate) fn tables_rewriting() -> bool {
 /// Persistent table `i` is about to be written (`crate::tablefill`).
 pub(crate) fn table_writing(i: u32) {
     thin::table_writing(i);
+}
+
+/// Since the last asking, with lists written down: what was placed in host
+/// lists shared by several title recordings (`crate::host::carriers_on`), as
+/// `thin`'s counts (none without them).
+pub(crate) fn carrier_counts() -> [u64; 5] {
+    thin::carrier_counts()
 }
 
 /// The list a submission names in place of title list `this` (with calls
@@ -3653,6 +3793,67 @@ mod lease_tests {
 
     fn detached(host: Arc<HostLease>) -> Detached {
         Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
+    /// What another title recording may follow in (a carrier): one host
+    /// list, not taken by a submission, with no wait, no part ended at a
+    /// write and no setup sync. Each of those is the queue's to order, list
+    /// by list.
+    #[test]
+    fn only_a_whole_untaken_recording_takes_another_behind_it() {
+        let mut list = Recorded::default();
+        assert!(list.whole());
+        // A wait for earlier work: a repeat of the list runs it again.
+        list.syncs = 1;
+        assert!(!list.whole());
+        list.syncs = 0;
+        // Taken by a submission: an earlier `ExecuteCommandLists` has it.
+        list.taken = true;
+        assert!(!list.whole());
+        list.taken = false;
+        // Cut at a wait for a memory value, or ended at a bottom-of-pipe
+        // write a queue waits for: a host list before this one.
+        list.earlier.push(Part { waits: Vec::new(), host: stub() });
+        assert!(!list.whole());
+        list.earlier.clear();
+        // A wait the queue stands at before it.
+        list.gate.push(ValueWait { address: 0x1000, comparison: 3, reference: 1, mask: None });
+        assert!(!list.whole());
+        list.gate.clear();
+        assert!(list.whole());
+    }
+
+    /// A segment's reset leaves the list of ours what it holds for the
+    /// recordings before it; a reset proper lets it go. A list closed by its
+    /// recording has no open end to take, and nothing left to close.
+    #[test]
+    fn a_segment_reset_keeps_what_the_recordings_before_it_left() {
+        let mut back = boxed(0, std::ptr::null(), Made::Back);
+        let this: This = (&raw const *back).cast();
+        let allocator = std::ptr::dangling();
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        {
+            let list = back.recorded.get_mut().unwrap();
+            assert!(!list.pristine && !list.closed);
+            list.uploads.push(vec![1, 2, 3]);
+        }
+        close_segment(this);
+        assert!(carrier_goes_on(this));
+        reset_segment(this, std::ptr::null());
+        {
+            let list = back.recorded.get_mut().unwrap();
+            assert_eq!(list.uploads.len(), 1, "its commands still name the block");
+            assert!(!list.closed && !list.taken && list.whole());
+            // The recording waits for earlier work: no other follows it.
+            list.syncs = 1;
+        }
+        assert!(!carrier_goes_on(this));
+        assert_eq!(close(this), S_OK);
+        // Closed by its recording: nothing was left open to take or close.
+        assert!(tail_open(this).is_none() && !claim_tail(this) && !seal_tail(this));
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.uploads.is_empty() && list.syncs == 0);
     }
 
     #[test]

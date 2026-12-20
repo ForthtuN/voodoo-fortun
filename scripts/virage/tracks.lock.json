@@ -1,5 +1,5 @@
 {
-  "version": "0.7.0",
+  "version": "0.7.2",
   "tools": {
     "record.py": "c08d159c6f1b2e44ab75d015768b06eaf75b83c72c7fb253a1ebeafb890ca4e1",
     "virage/__init__.py": "7366882744e98ba8b24221da67d6657f89238908deff4924f815e8e782cceb09",
@@ -7,7 +7,7 @@
     "virage/inject.py": "72efc7461cda587ea66dbaf552e841eac355559081ecc43b16a83179a9e7b20b",
     "virage/record.py": "7023a1dd53cb32f3a55330c8cfa6186c621dde76dae0570bf4babb7851bbfa87",
     "virage/track_config.py": "d312fd96da61f27b528fb362106f6b8be380b5af6840a5391c7f938f4244d7c4",
-    "local/tools/virage.dll": "f451eaa6a9b5a64f4fb5c2c0df3edcc8798f30ec4d0de11fafaf12da3fce820a",
+    "local/tools/virage.dll": "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5",
     "sample-load.ps1": "96400e2c9933284694148d599eb238f7446f275ba3394febf6468fb01a4fc537"
   },
   "tracks": {

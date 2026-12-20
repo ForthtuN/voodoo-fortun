@@ -102,6 +102,8 @@ pub struct LaunchOptions {
     pub game_language: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
+    /// `LARP_NO_LETTERBOX`: the cinematic bars of cutscenes and the idle camera removed.
+    pub no_letterbox: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
@@ -182,6 +184,7 @@ impl Default for LaunchOptions {
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
+            no_letterbox: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,
@@ -228,6 +231,7 @@ pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
 pub(crate) const PREPARE_MODES: &[&str] = &["full", "balanced", "fast"];
+pub(crate) const MIN_MEMORY_BUDGET_MB: u64 = 512;
 pub(crate) const MAX_BUDGET_MB: u64 = u64::MAX >> 20;
 pub(crate) const MAX_CACHE_GB: u64 = u64::MAX >> 30;
 
@@ -285,6 +289,23 @@ impl Config {
         let mut config = crate::platform::initial(base);
         config.migrate_profiles();
         config
+    }
+
+    // Recover old GB-as-MB entries even in inactive profiles, before a
+    // switch can restore them. The texture cache has its own smaller range.
+    pub(crate) fn normalize_memory_budgets(&mut self) -> bool {
+        let mut changed = false;
+        for launch in std::iter::once(&mut self.launch)
+            .chain(self.profiles.values_mut().map(|profile| &mut profile.launch))
+        {
+            for budget in [&mut launch.stream_budget, &mut launch.card_budget] {
+                if budget.is_some_and(|mb| mb < MIN_MEMORY_BUDGET_MB) {
+                    *budget = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn migrate_profiles(&mut self) -> bool {
@@ -347,6 +368,7 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                dirty |= config.normalize_memory_budgets();
                 if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
@@ -426,8 +448,8 @@ impl Config {
             ("Card budget", options.card_budget),
         ] {
             ensure!(
-                value.is_none_or(|amount| (1..=MAX_BUDGET_MB).contains(&amount)),
-                "{label} must be a positive number of MB"
+                value.is_none_or(|amount| (MIN_MEMORY_BUDGET_MB..=MAX_BUDGET_MB).contains(&amount)),
+                "{label} must be at least {MIN_MEMORY_BUDGET_MB} MB (in megabytes, e.g. 6144 for 6 GB)"
             );
         }
         ensure!(
@@ -886,5 +908,36 @@ mod tests {
             None,
             "an unset directory never resolves against the working directory"
         );
+    }
+
+    #[test]
+    fn memory_budgets_reject_gb_typos_and_migrate_legacy_small_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.launch.card_budget = Some(8);
+        assert!(config.validate().is_err());
+        config.launch.card_budget = Some(511);
+        assert!(config.validate().is_err());
+        config.launch.card_budget = Some(512);
+        assert!(config.validate().is_ok());
+
+        config.launch.stream_budget = Some(12);
+        assert!(config.validate().is_err());
+        config.launch.stream_budget = Some(511);
+        assert!(config.validate().is_err());
+        config.launch.stream_budget = Some(512);
+        config.launch.kept_mips_mb = Some(1);
+        assert!(config.validate().is_ok());
+
+        // Existing launcher-config.json with a saved small value (e.g. `8`)
+        // resets to None (Default) on load so the user auto-recovers.
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"cardBudget": 8, "streamBudget": 16}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.card_budget, None);
+        assert_eq!(loaded.launch.stream_budget, None);
     }
 }

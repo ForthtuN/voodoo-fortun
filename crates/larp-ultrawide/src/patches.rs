@@ -965,7 +965,28 @@ fn is_game_image(id: (u32, u32), read: Read) -> bool {
 /// The version in the game folder's MicrosoftGame.Config (VICTORY_GAME_DIR, else victory.toml's game_dir).
 fn config_version() -> Option<String> {
     let dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from).or_else(|| Some(game_exe()?.parent()?.to_path_buf()))?;
-    identity_version(&std::fs::read_to_string(dir.join("MicrosoftGame.Config")).ok()?)
+    let mut fallback = None;
+    let exact = dir.join("MicrosoftGame.Config");
+    let manifest = if exact.is_file() {
+        Some(exact)
+    } else {
+        let mut primary = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if !path.is_file() { continue; }
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.eq_ignore_ascii_case("microsoftgame.config") {
+                primary = Some(path);
+                break;
+            }
+            if fallback.is_none() && text.eq_ignore_ascii_case("microsoftgame.config.txt") {
+                fallback = Some(path);
+            }
+        }
+        primary.or(fallback)
+    }?;
+    identity_version(&std::fs::read_to_string(manifest).ok()?)
 }
 
 fn identity_version(t: &str) -> Option<String> {

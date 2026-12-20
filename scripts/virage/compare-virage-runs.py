@@ -1,6 +1,7 @@
-"""Validate two sealed VIrage sessions and replay their raw QPC evidence."""
+"""Replay sealed VIrage sessions. Print pacing to stderr and JSON to stdout or --json-out."""
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 import math
 import os
 from pathlib import Path
@@ -17,6 +18,10 @@ from proof import check, digest, read, require
 LOCK = read(HERE / "tracks.lock.json")
 POLICY = HERE / "budgets.v1.json"
 PHASES = ("flight", "quarter", "half", "three_quarters")
+EDGE_TOLERANCE_NS = 250_000_000
+HEAVY_START_NS, HEAVY_END_NS = 10_000_000_000, 30_000_000_000
+FRAME_FIELDS = "elapsed_seconds qpc_ticks qpc_hz swap_chain frametime_ms pass phase"
+FLIGHT_PHASES = PHASES + tuple(f"flight_{i}" for i in range(1, 5))
 RAW = {"report": "run.json", "presents": "presents.csv", "frames": "frames.csv",
        "scenario": "scenario.jsonl", "launch": "launch.json", "effective": "effective.json",
        "victory": "victory.log", "stdout": "stdout.log", "stderr": "stderr.log"}
@@ -107,6 +112,162 @@ def metrics(ticks, hz, seconds):
     return result
 
 
+def pacing_stats(changes, incomplete):
+    if not changes:
+        return dict(status="unavailable", reason="no consecutive intervals")
+    changes.sort()
+    count = len(changes)
+    # Linear interpolation at (n - 1) * q, as in the exploratory pacing audit.
+    lo, rem = divmod((count - 1) * 95, 100)
+    p95 = changes[lo] + (changes[min(lo + 1, count - 1)] - changes[lo]) * rem / 100
+    jumps = sum(x > 10 for x in changes)
+    return dict(status="incomplete" if incomplete else "available", median_abs_delta_ms=median(changes),
+                p95_abs_delta_ms=p95, jumps_gt_10_ms=jumps, pairs=count, jump_percent=100 * jumps / count)
+
+
+def pacing_pass(entry, frames, origin, chain, *, contaminated=False):
+    """Use recorder order. Filtering invalid or secondary rows first would invent pairs."""
+    index = str(entry["index"])
+    start, end = entry.get("capture_start_qpc_ns"), entry.get("capture_end_qpc_ns")
+    full, heavy = [], []
+    previous = None
+    # A truncated pass can have a summary matching every surviving interval.
+    incomplete = contaminated or entry.get("status") != "complete"
+    start_covered = end_covered = False
+    samples = 0
+    for row in frames:
+        if len(row) != 7:
+            previous = None
+            incomplete = True
+            continue
+        elapsed, tick, hz, key, value, number, phase = row
+        # Quarter checkpoints are labels within the same uninterrupted flight.
+        if number != index or phase not in FLIGHT_PHASES or (chain and key != chain):
+            previous = None
+            continue
+        if not value and not samples:  # The first Present has no interval.
+            previous = None
+            continue
+        try:
+            interval = Decimal(value)
+            if not key.strip() or not math.isfinite(interval) or interval <= 0:
+                raise ValueError
+            stamp = None
+            if tick or hz:
+                stamp = integer(int(tick)) * 1_000_000_000 // integer(int(hz))
+            elif elapsed and origin is not None:
+                stamp = origin + round(float(elapsed) * 1e9)
+            if stamp is not None and ((start is not None and stamp < start)
+                                      or (end is not None and stamp >= end)):
+                previous = None
+                continue
+            offset = stamp - start if stamp is not None and start is not None else None
+        except (ValueError, InvalidOperation, OverflowError):
+            previous = None
+            incomplete = True
+            continue
+        samples += 1
+        inside = offset is not None and HEAVY_START_NS <= offset < HEAVY_END_NS
+        if previous and previous[0] == key:
+            _, last, prior_stamp, prior_inside = previous
+            # A deleted CSV row leaves a hole even without an explicit blank separator.
+            if stamp is not None and prior_stamp is not None and stamp <= prior_stamp:
+                previous = None
+                incomplete = True
+                continue
+            if (stamp is None) != (prior_stamp is None) or (stamp is not None and
+                    abs((stamp - prior_stamp) / 1e6 - float(interval)) > 0.00015):
+                incomplete = True
+            else:
+                change = float(abs(interval - last))
+                full.append(change)
+                if inside and prior_inside:
+                    heavy.append(change)
+        if inside:
+            start_covered |= offset - HEAVY_START_NS <= EDGE_TOLERANCE_NS
+            end_covered |= HEAVY_END_NS - offset <= EDGE_TOLERANCE_NS
+        previous = key, interval, stamp, inside
+    expected = entry.get("summary", {}).get("samples")
+    incomplete |= expected is not None and samples != expected
+    result = {"flight": pacing_stats(full, incomplete)}
+    if route(entry) == "city-cpu-night":
+        result["10-30s"] = pacing_stats(heavy, incomplete or not (start_covered and end_covered))
+        if not heavy:
+            result["10-30s"]["reason"] = "no consecutive timestamped intervals in window"
+    return result
+
+
+def diagnostic_frames(path):
+    # Older files can lack clock columns. csv.reader retains empty lines as gaps.
+    with proof.local(path, "frames.csv").open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        fields = next(reader, [])
+        require(len(fields) == len(set(fields)) and {"pass", "phase", "swap_chain", "frametime_ms"} <= set(fields),
+                "invalid frames.csv header")
+        columns = [fields.index(k) if k in fields else None for k in FRAME_FIELDS.split()]
+        return [[row[i] if i is not None else "" for i in columns] if len(row) == len(fields) else []
+                for row in reader]
+
+
+def pacing_source(path, run):
+    """Unsealed captures can supply diagnostics only. Never relax Run validation."""
+    keys = []
+    try:
+        raw = run.raw if run else read(proof.local(path, "run.json"))
+        entries = raw["passes"]
+        for entry in entries:
+            name = route(entry)
+            require(isinstance(name, str) and name.strip(), "missing route")
+            keys.append((integer(entry["index"]), name))
+        frames = run.frame_rows if run else diagnostic_frames(path)
+        chain = raw.get("summary", {}).get("swap_chain")
+        contaminated = raw.get("status") == "contaminated"
+        return {key: pacing_pass(entry, frames, raw.get("capture_start_qpc_ns"), chain, contaminated=contaminated)
+                for key, entry in zip(keys, entries)}
+    except (OSError, csv.Error, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return {key: {} for key in keys}
+
+
+# Advisory screen only. A release budget requires repeated matched controls.
+PACING_SCREEN = {"median_abs_delta_ms": 1, "p95_abs_delta_ms": 1, "jump_percent": 2}
+
+
+def pacing_checks(sources):
+    baseline, candidate = sources
+    missing = dict(status="unavailable", reason="missing pass or unreadable pacing evidence")
+    for index, name in sorted(baseline.keys() | candidate.keys() or {(1, "unknown")}):
+        key = index, name
+        windows = ("flight", "10-30s") if name == "city-cpu-night" else ("flight",)
+        for window in windows:
+            a, b = (side.get(key, {}).get(window, missing) for side in sources)
+            complete = a["status"] == b["status"] == "available"
+            flags = [k for k, limit in PACING_SCREEN.items() if complete and b[k] - a[k] >= limit]
+            observed = dict(index=index, route=name, window=window, baseline=a, candidate=b,
+                            pacing_review_flags=flags, diagnosticOnly=False)
+            yield check("PACING", f"{index}/{name}/{window}", "pass" if complete else "unverified", observed)
+
+
+def print_pacing(report):
+    def describe(side):
+        if side["status"] == "unavailable":
+            return f"unavailable ({side['reason']})"
+        prefix = "incomplete " if side["status"] == "incomplete" else ""
+        return (f"{prefix}median {side['median_abs_delta_ms']:.2f} ms, p95 {side['p95_abs_delta_ms']:.2f} ms, "
+                f">10 ms {side['jumps_gt_10_ms']:,}/{side['pairs']:,} ({side['jump_percent']:.2f}%)")
+
+    for item in report["checks"]:
+        if item["id"] != "PACING":
+            continue
+        data = item["observed"]
+        label = " (diagnostic only)" if data["diagnosticOnly"] else ""
+        print(f"Pacing {item['scope']}{label} absolute frame-time changes | "
+              f"baseline {describe(data['baseline'])} | candidate {describe(data['candidate'])}", file=sys.stderr)
+        if data["pacing_review_flags"]:
+            names = {"median_abs_delta_ms": "median", "p95_abs_delta_ms": "p95", "jump_percent": "jump share"}
+            worse = ", ".join(names[k] for k in data["pacing_review_flags"])
+            print(f"REVIEW: {item['scope']} pacing worsened ({worse})", file=sys.stderr)
+
+
 def confirm(summary, chain, data):
     require(summary["swap_chain"] == chain and integer(summary["samples"]) == data["samples"], "sample count")
     for key, field in (("fps", "fps_mean"), ("p50", "frametime_p50_ms"),
@@ -136,8 +297,8 @@ def measure(run, entry, win):
                 phase_ticks[phase].append(tick)
         if key == chain:
             selected = within
-    require(selected and max(selected[0] / hz - start / 1e9, end / 1e9 - selected[-1] / hz) <= 0.25,
-            "uncovered pass edge")
+    require(selected and max(selected[0] / hz - start / 1e9, end / 1e9 - selected[-1] / hz)
+            <= EDGE_TOLERANCE_NS / 1e9, "uncovered pass edge")
     actual = run.frames.get(entry["index"], [])
     require(len(actual) == len(expected), "frames coverage")
     for row, (tick, key, elapsed, interval, phase) in zip(actual, sorted(expected)):
@@ -241,7 +402,8 @@ class Run:
         self.chain = raw["summary"]["swap_chain"]
         require(self.chain in self.streams and self.chain, "selected chain")
         self.frames = {}
-        for row in rows(root / "frames.csv", "elapsed_seconds qpc_ticks qpc_hz swap_chain frametime_ms pass phase"):
+        self.frame_rows = list(rows(root / "frames.csv", FRAME_FIELDS))
+        for row in self.frame_rows:
             self.frames.setdefault(integer(int(row[5])), []).append(row)
         self.provenance = (self.doc["id"], p["runId"], (p["pid"], proof.timestamp(p["processStartUtc"])),
                            p["cacheInstanceId"], digest(self.streams[self.chain]), digest([ns(e) for e in events]))
@@ -335,7 +497,10 @@ def delta(base, candidate, policy):
 
 
 def artifact(root, path, role):
-    return proof.reference(root, path.resolve().relative_to(root).as_posix(), role)
+    # Run expands Windows short names. Match that spelling for the relative
+    # name, keeping the original root for proof.reference's reparse checks.
+    name = path.resolve().relative_to(root.resolve()).as_posix()
+    return proof.reference(root, name, role)
 
 
 def compare(a_path, b_path, review_path=None, root=None):
@@ -347,10 +512,11 @@ def compare(a_path, b_path, review_path=None, root=None):
     checks, refs, diag = [], [], []
     payload = dict(baseline=None, candidate=None, policySha256=proof.sha(POLICY), reviewRef=None,
                    legs=[], headlineDeltas=[])
-    runs = []
+    runs, pacing = [], []
     if paths[0].resolve() == paths[1].resolve():
         checks.append(check("SELF", "pair", "unverified"))
     for label, path in zip(("baseline", "candidate"), paths):
+        x = None
         try:
             if not path.resolve().is_relative_to(root):
                 checks.append(check("LAYOUT", label, "unverified", "run outside declared output root"))
@@ -363,6 +529,7 @@ def compare(a_path, b_path, review_path=None, root=None):
                 checks.append(check("PARTIAL", f"{label}/{i+1}" if i >= 0 else label, "unverified", reason))
         except Exception as e:
             checks.append(check("TELEMETRY", label, "unverified", str(e)))
+        pacing.append(pacing_source(path, x))
     try:
         if len(runs) == 2 and not any(c["id"] == "SELF" for c in checks):
             a, b = runs
@@ -400,14 +567,18 @@ def compare(a_path, b_path, review_path=None, root=None):
     except Exception as exc:
         code = "SELF" if "reused recording" in str(exc) else ("VISUAL" if payload["reviewRef"] else "ASYMMETRIC")
         checks.append(check(code, "pair", "unverified", str(exc)))
+    if len(pacing) == 2:
+        checks.extend(pacing_checks(pacing))
     if any(c["status"] == "unverified" for c in checks):
         diag = [dict(diagnosticOnly=True, **d) for d in payload["headlineDeltas"]]
         payload["headlineDeltas"] = []
         # Retain all findings while keeping numerical deltas exclusively in diagnostics.
         for c in checks:
+            if c["id"] == "PACING":
+                c["observed"]["diagnosticOnly"] = True
             if c["status"] == "fail" and c["id"] != "VISUAL":
                 c["observed"] = "see diagnostics"
-        checks = [c for c in checks if c["status"] != "pass" or c["id"] == "VISUAL"]
+        checks = [c for c in checks if c["status"] != "pass" or c["id"] in ("VISUAL", "PACING")]
     unique = {f["path"].casefold(): f for f in refs}
     return proof.report("comparison", payload, checks, unique.values(), diag, tool=__file__)
 
@@ -439,6 +610,7 @@ def main():
         result = compare(args.baseline, args.candidate, args.review,
                          args.root or (args.json_out.parent if args.json_out else None))
         rc = proof.emit(result, args.json_out)
+        print_pacing(result)
         proof.outcome(result, args.json_out)
         return rc
     except Exception as exc:

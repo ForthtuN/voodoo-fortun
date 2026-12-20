@@ -5,7 +5,6 @@
 
 use super::*;
 
-const RESOLVE: &str = "9a33a94e28209a2f";
 const RECORD_DISTANCE: u64 = 64;
 
 type Extent = (u64, u32);
@@ -75,10 +74,10 @@ impl State {
         records: &crate::indirect::Records,
         span: (u64, u64),
     ) -> Option<FullRecord> {
-        let stage = pipeline.stages.first()?;
-        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+        if !pipeline.indirect.water_resolve {
             return None;
         }
+        let stage = pipeline.stages.first()?;
         let &Root::Table(table) = self.roots_ref(true).get(1)? else {
             return None;
         };

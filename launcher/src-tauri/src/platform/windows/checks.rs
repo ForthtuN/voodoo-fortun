@@ -134,9 +134,13 @@ fn adapter_facts(
 }
 
 #[cfg(windows)]
-pub(crate) fn facts() -> Facts {
+pub(crate) fn facts(runner: Option<&Path>) -> Facts {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let fit = |card: &super::hardware::Adapter| super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart));
+    // The game's own D3D12 runtime decides what its host device can do.
+    let agility = runner.and_then(super::dxr::agility_dir);
+    let fit = |card: &super::hardware::Adapter| {
+        super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart), agility.as_deref())
+    };
     let mut facts = adapter_facts(super::hardware::adapters(), fit, live_hags);
     // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
     unsafe {
@@ -603,7 +607,8 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
     if facts.gpu.is_empty() {
         return None;
     }
-    let tier = host_tier(facts, super::dxr::query_tier);
+    let agility = exe.and_then(super::dxr::agility_dir);
+    let tier = host_tier(facts, |luid| super::dxr::query_tier(luid, agility.as_deref()));
     let text = exe.and_then(Path::to_str);
     let drs = match (facts.vendor, exe) {
         (0x10de, Some(exe)) => super::dxr::read(exe),
@@ -632,7 +637,7 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
 
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
-    let facts = facts();
+    let facts = facts(setup_runner(&config.paths.larp_exe).ok());
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));

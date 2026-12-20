@@ -393,10 +393,19 @@ function renderKeybindsTab(bindingsOnly = true): string {
           </details>`
       }
 
+      const hasAircraft = group.actions.some(action => action.key === 'AircraftYawLeft')
       return `
         <div class="adv-section">
           <h3 class="adv-section-title">${tx(group.title)}</h3>
-          <div class="flat-rows">${rowsHtml}</div>
+          <div class="flat-rows">
+            ${hasAircraft ? renderBindingSwitch('aircraftBumperYaw',
+              'Aircraft Bumper Yaw',
+              'Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.') : ''}
+            ${hasAircraft ? renderBindingSwitch('aircraftTenkeyless',
+              'Aircraft Tenkeyless',
+              'While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).') : ''}
+            ${rowsHtml}
+          </div>
         </div>`
     })
     .join('')
@@ -558,6 +567,8 @@ function handleBindingChange(target: HTMLInputElement | HTMLSelectElement): bool
       | 'menuMouse'
       | 'keyboardDriving'
       | 'nativeActions'
+      | 'aircraftBumperYaw'
+      | 'aircraftTenkeyless'
       | 'autoPadLayout'
       | 'wheelWeaponSwitch'
     state.bindingsState[key] = (target as HTMLInputElement).checked

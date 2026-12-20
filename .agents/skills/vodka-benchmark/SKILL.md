@@ -15,4 +15,6 @@ Record exact build IDs and settings. Use the same isolated scenario, input timel
 
 Export raw frame intervals and monotonic markers outside Git. Use the same scoring window in both builds. Record medians across repeats, tails, worst gaps and duration-normalized hitch counts. Separate base frames from displayed frames. Cross-check any outlier with logs or a trace before naming its cause. Change one variable for the next discriminating run.
 
+Read [automatic frame pacing](../../../docs/visual-regression.md#automatic-frame-pacing). Report each pass's baseline and candidate median and p95 absolute frame-time changes, jumps over 10 ms, total pairs and jump percentage. Include the separate 10 to 30 second section for `city-cpu-night`. Inspect the comparator's `PACING` checks and `observed.pacing_review_flags` even on PASS or higher FPS. Recollect incomplete or unavailable evidence. Keep worsening flags advisory until repeated matched controls establish hard budgets.
+
 Return the run matrix, formula, exclusions, variability and any regression, even if the mean improved. Never generalize a synthetic speedup to gameplay.

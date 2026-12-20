@@ -209,11 +209,18 @@ pub fn options() -> Options {
     o
 }
 
+/// Non-Windows: no monitor query; auto_res leaves the resolution alone.
+#[cfg(not(windows))]
+fn screen_size() -> Option<(u32, u32)> {
+    None
+}
+
 /// The primary monitor's size in pixels, if it is inside the range res_x/res_y accept.
 ///
 /// VODKA: asked per-monitor DPI aware. vodka.exe is not DPI aware at startup, so Windows answered with the size
 /// divided by the display scale (5120x2160 at 150% came back as 3413x1440) and the game was patched to that, then
 /// stretched to the monitor: HUD and text drawn at two thirds of the monitor's resolution.
+#[cfg(windows)]
 fn screen_size() -> Option<(u32, u32)> {
     use crate::sys::{GetSystemMetrics, SetThreadDpiAwarenessContext};
     const PER_MONITOR_AWARE_V2: isize = -4;
@@ -276,6 +283,7 @@ fn parse(text: &str) -> Options {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn screen_size_leaves_the_threads_dpi_awareness_as_it_was() {
         use crate::sys::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};

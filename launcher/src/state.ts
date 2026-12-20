@@ -54,6 +54,8 @@ class LauncherState {
   updateInfo: UpdateInfo | undefined
   updateChecking = false
   updateInstalling = false
+  /** A VIrage benchmark owns the game until it finishes. */
+  benchmarkActive = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
   dismissedVersion = ''

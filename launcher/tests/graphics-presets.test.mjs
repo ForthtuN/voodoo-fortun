@@ -154,6 +154,46 @@ test('downgrading customized Pro removes each unchanged override and preserves p
   }
 })
 
+test('leaving Pro from the console row gives back the values chosen before Pro and keeps edits made under Pro', () => {
+  for (const id of ['series-x', 'series-s']) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.config.launch.console = 'series-x'
+    const before = { ray_reconstruction: 'on', reflex: 'on', texture_streaming_quality: 'high', bvh_quality: 'high' }
+    Object.assign(app.values, before)
+    app.applyConsoleProfile('ps5-pro')
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'medium')
+    app.values.water_quality = 'low'
+    app.applyConsoleProfile(id)
+    assert.equal(app.activeConsoleProfile(), id)
+    for (const [key, value] of Object.entries(before)) assert.equal(app.settingValue(key), value, key)
+    assert.equal(app.settingValue('water_quality'), 'low')
+    assert.equal(app.settingValue('tree_tessellation_enabled'), 'default')
+    assert.ok(!('water_quality' in app.writes.at(-1)))
+    app.undoGraphicsPreset()
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    app.applyConsoleProfile(id)
+    // Given back once: a later way back to Pro does not reuse them.
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
+  }
+})
+
+test('leaving Pro ignores the values saved before Pro in another profile or data folder', () => {
+  for (const change of [app => { app.config.activeProfile = 'Other' }, app => { app.config.paths.dataDir = 'other' }]) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.config.launch.console = 'series-x'
+    Object.assign(app.values, { ray_reconstruction: 'on', texture_streaming_quality: 'high' })
+    app.applyConsoleProfile('ps5-pro')
+    change(app)
+    app.applyConsoleProfile('series-x')
+    assert.equal(app.activeConsoleProfile(), 'series-x')
+    assert.equal(app.settingValue('ray_reconstruction'), 'default')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
+  }
+})
+
 test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
   const app = fixture('rdna3')
   app.hardware.vendorId = 0x1002
@@ -259,13 +299,13 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.match(html, /Quality preset.*Console profile/s)
   assert.match(html, /data-profile="balanced"/)
   assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
-  assert.match(app.defaultResolutionLabel(), /Auto \(1920x1080\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(1920×1080\)/)
   const { displayWidth, displayHeight } = app.hardware
   Object.assign(app.hardware, { displayWidth: 3840, displayHeight: 1600 })
   app.config.launch.ultrawide = true
-  assert.match(app.defaultResolutionLabel(), /Auto \(3840x1600\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(3840×1600\)/)
   app.config.launch.ultrawide = false
-  assert.doesNotMatch(app.defaultResolutionLabel(), /3840x1600/)
+  assert.doesNotMatch(app.defaultResolutionLabel(), /3840×1600/)
   Object.assign(app.hardware, { displayWidth, displayHeight })
   const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
   assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])

@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { confirmAction } from './confirm'
 import { icons } from './controls'
+import { dropdownTarget, syncDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { flushPendingWrites } from './flush'
@@ -46,10 +47,14 @@ export function renderPlayProfiles(): string {
 // Preserve the focused slider or text field on the first automatic save.
 function refreshProfileControls(): void {
   const play = el('play-profiles')
-  if (play) play.innerHTML = renderPlayProfiles()
+  if (play) {
+    play.innerHTML = renderPlayProfiles()
+    syncDropdowns(play)
+  }
   const bar = el('settings-profile-bar')
   if (bar) {
     bar.innerHTML = renderProfileControls()
+    syncDropdowns(bar)
     const caption = el('profile-caption')
     if (caption) caption.textContent = profileLabel(state.config.activeProfile)
   }
@@ -108,6 +113,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
   if (profileEditBlocked()) {
     for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
       select.value = state.config.activeProfile
+      syncDropdowns(select)
     }
     return
   }
@@ -157,15 +163,16 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     setNotice(action.kind === 'export' ? t('Could not export the profile.') : profileError(error), true)
     el('notice')?.scrollIntoView({ block: 'nearest' })
   } finally {
-    for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
-      select.value = state.config.activeProfile
-    }
     state.editingProfile = false
     state.runtimeAuto?.settled()
     views.updateChrome()
+    for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
+      select.value = state.config.activeProfile
+      syncDropdowns(select)
+    }
     const form = el('new-profile')
     if (form && !form.hidden) el('profile-name')?.focus({ preventScroll: true })
-    else el(state.tab === 'Play' ? 'play-profile' : 'settings-profile')?.focus({ preventScroll: true })
+    else dropdownTarget(el(state.tab === 'Play' ? 'play-profile' : 'settings-profile'))?.focus({ preventScroll: true })
   }
 }
 

@@ -1,5 +1,42 @@
 [
   {
+    "name": "Series X explicit 5120x2160",
+    "gpu": "GeForce RTX 4090", "arch": "ada", "gb": 24,
+    "launch": {"console":"series-x","resolution":"5120x2160"},
+    "settings": {},
+    "estimate": 8622, "budget": 22976, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series X explicit 5120x1440",
+    "gpu": "GeForce RTX 4090", "arch": "ada", "gb": 24,
+    "launch": {"console":"series-x","resolution":"5120x1440"},
+    "settings": {},
+    "estimate": 7996, "budget": 22976, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "8 GiB keeps a saved 3x request at one neural pass",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"resolution":"1920x1080"}, "settings": {"neural_rendering":"on","neural_rendering_passes":"3x"},
+    "observed": 7200, "estimate": 6070, "wineEstimate": 5650, "budget": 7200, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "2x neural rendering adds one feature and a half-scale ping surface",
+    "gpu": "NVIDIA GeForce RTX 4080", "arch": "ada", "gb": 16,
+    "launch": {"resolution":"1920x1080"}, "settings": {"neural_rendering":"on","neural_rendering_scale":"50%","neural_rendering_passes":"2x"},
+    "observed": 14500, "estimate": 6752, "wineEstimate": 6150, "budget": 14500, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "3x neural rendering shares the second pass ping surface",
+    "gpu": "NVIDIA GeForce RTX 4080", "arch": "ada", "gb": 16,
+    "launch": {"resolution":"1920x1080"}, "settings": {"neural_rendering":"on","neural_rendering_passes":"3x"},
+    "observed": 14500, "estimate": 7418, "wineEstimate": 6150, "budget": 14500, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
     "name": "8 GiB manual 3600 MiB matches native Auto at a 7200 MiB budget",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"streamBudget":3600}, "settings": {},

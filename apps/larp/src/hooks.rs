@@ -26,6 +26,7 @@ fn opt_fence_wait_enabled() -> bool {
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     // The title's recursive locks also wait when GPU fence detours are off.
     watchdog_lock::install(blake3_hex, base);
+    watchdog_table::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -54,6 +55,10 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+mod watchdog_table;
+
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
 /// a semaphore slot. A failed compare normally updates the caller's snapshot
@@ -66,7 +71,6 @@ mod watchdog_lock {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const CALL: usize = 0xA7_C3EE;
     const WAIT: usize = 0x6180;
     const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
@@ -77,7 +81,7 @@ mod watchdog_lock {
         if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
             return;
         }
-        if !BUILD.eq_ignore_ascii_case(hash) {
+        if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
             tracing::warn!("hook: lock retry unavailable for this build");
             return;
         }
@@ -578,7 +582,7 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+    let early = budget_now(larp_hle::settings::output_size())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
@@ -595,9 +599,10 @@ fn backbuffer_budget(
     });
 }
 
-/// Even a listed mode can be superseded by the Ultrawide toggle.
-fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+/// A listed environment size always takes precedence over the Ultrawide
+/// toggle. Auto has no environment size and waits for the actual output.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
 fn backbuffer_target(
@@ -2941,6 +2946,57 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+const LETTERBOX_SITE: usize = 0x191_4942;
+/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
+const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
+    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
+    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
+    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
+];
+
+/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
+fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
+    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
+        let found = read(rva, bytes.len());
+        (found != bytes).then_some((rva, found, bytes))
+    })
+}
+
+fn letterbox_supported(hash: &str, image_size: usize) -> bool {
+    larp_game::identify(hash).is_some()
+        && LETTERBOX_GUARDS.iter().all(|(rva, bytes)| rva + bytes.len() <= image_size)
+}
+
+/// Removes cinematic bars at startup only. The instruction that makes the letterbox height,
+/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
+/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
+/// are compared first, so another build (or another mod's patch there) is left alone. Call before
+/// the title runs.
+///
+/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
+/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
+pub fn letterbox(hash: &str, base: usize, image_size: usize) {
+    if !std::env::var("LARP_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    if !letterbox_supported(hash, image_size) {
+        tracing::warn!("hook: letterbox height left unchanged for an unrecognized or truncated image");
+        return;
+    }
+    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
+    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
+        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
+        return;
+    }
+    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
+    // write keeps the instruction's length (4 bytes, the last two changed).
+    match unsafe { larp_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
+        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
+        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`larp_game::hooks::FirstPerson`).
@@ -3642,16 +3698,12 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600)), false), None);
-        assert_eq!(budget_now(Some((3840, 2400)), false), None);
-        assert_eq!(budget_now(None, false), None);
-        assert_eq!(budget_now(Some((1920, 1080)), true), None);
-        assert_eq!(budget_now(Some((3840, 2160)), true), None);
+        for size in larp_game::settings::TITLE_SIZES {
+            assert_eq!(budget_now(Some(size)), Some(size));
+        }
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
     }
 
     #[test]
@@ -3687,6 +3739,10 @@ mod backbuffer_budget_tests {
     fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
         for (w, h, expected) in [
             (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (3840, 1600, 0x0880_0000),
+            (1600, 900, 0x04E0_0000),
+            (1440, 1080, 0x0640_0000),
+            (2160, 1440, 0x0660_0000),
             (5160, 2160, 0x0B40_0000),
             (3440, 1440, 0x0800_0000),
             (5120, 1440, 0x0BC0_0000),
@@ -3710,6 +3766,7 @@ mod backbuffer_budget_tests {
         for c in def.choices {
             let (w, h) = larp_game::settings::size_of(c.value);
             if !larp_game::settings::title_lists(w, h) {
+                assert!(larp_ultrawide::host_covers_size((w, h)), "{}", c.text);
                 assert_eq!(
                     larp_game::settings::ui_plane(w, h),
                     larp_ultrawide::ui_size((w, h)),
@@ -3718,5 +3775,59 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
+
+    /// A stand-in image covering the guarded range, filled with the expected bytes.
+    fn image() -> (usize, Vec<u8>) {
+        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
+        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
+        let mut code = vec![0xCC; end - start];
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
+        }
+        (start, code)
+    }
+
+    #[test]
+    fn unknown_and_truncated_images_are_rejected_before_reading_code() {
+        let hash = larp_game::KNOWN_BUILDS[0].blake3;
+        let (start, code) = image();
+        let end = start + code.len();
+        assert!(super::letterbox_supported(hash, end));
+        assert!(!super::letterbox_supported(hash, end - 1));
+        assert!(!super::letterbox_supported(&hash[..63], end));
+    }
+
+    #[test]
+    fn the_shipping_bytes_match() {
+        let (start, code) = image();
+        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
+    }
+
+    #[test]
+    fn any_changed_guard_byte_leaves_the_title_alone() {
+        let (start, clean) = image();
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            for i in 0..bytes.len() {
+                let mut code = clean.clone();
+                code[rva - start + i] ^= 0xFF;
+                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
+            }
+        }
+    }
+
+    #[test]
+    fn an_already_patched_site_is_not_patched_twice() {
+        let (start, mut code) = image();
+        let at = LETTERBOX_SITE - start;
+        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
+        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
     }
 }
