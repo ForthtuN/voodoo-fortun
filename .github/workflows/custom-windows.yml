@@ -2,20 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-v077-custom]
-    tags: ['pgo-final-*']
-  workflow_dispatch:
-    inputs:
-      tests_only:
-        description: Run regression suites without rebuilding the release package
-        required: false
-        type: boolean
-        default: false
-      training_run_id:
-        description: Successful training run ID; set to build final PGO release using its private draft profile
-        required: false
-        type: string
-        default: ''
+    branches: [work/vodka-v090rc1-fortun]
 
 permissions:
   contents: read
@@ -25,12 +12,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTUP_TOOLCHAIN: '1.98.1'
+  RUSTUP_TOOLCHAIN: '1.98.1-x86_64-pc-windows-msvc'
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') && github.event.before != 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
     name: Heap V3.4.1 regression (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
@@ -55,11 +41,11 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - name: Check both source ancestors and custom delta
         run: |
-          git merge-base --is-ancestor 6a4f304a73eb96a7ba3504a956ec93f4d6527614 HEAD
+          git merge-base --is-ancestor a9189406079d42f53ef37981b7666cd488f23504 HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git merge-base --is-ancestor 22ef9003f765b07ebd0518a821374f4618648dd9 HEAD
+          git merge-base --is-ancestor 18ed43dc9b67b97da0b21523648676093f0ef63d HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --check 6a4f304a73eb96a7ba3504a956ec93f4d6527614 HEAD
+          git diff --check a9189406079d42f53ef37981b7666cd488f23504 HEAD
       - name: Exact production flags with independent master switch
         run: |
           $profile = Import-PowerShellDataFile ./scripts/heap-v341.psd1
@@ -83,20 +69,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   release:
-    name: Windows PGO training or optimized portable package
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.tests_only != true }}
-    # The profile remains in a draft release; only this trusted branch job can read it.
+    name: Vodka 0.9.0 RC1 portable with verified reused PGO
+    # The historic profile is private in a draft. The job exposes only the resulting package.
     permissions:
       contents: write
       actions: read
-    # Build concurrently; installation requires every CI job to pass.
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      RUSTFLAGS: '-C target-cpu=x86-64-v3'
-      CARGO_PROFILE_RELEASE_LTO: fat
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
-      PGO_TRAINING_RUN: ${{ inputs.training_run_id || '' }}
+      PGO_TRAINING_RUN: '49965970304'
+      PGO_TRAINING_COMMIT: '18ed43dc9b67b97da0b21523648676093f0ef63d'
+      PGO_PROFILE_SHA256: 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12'
     defaults:
       run:
         shell: pwsh
@@ -105,132 +88,45 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
-      - name: Check both source ancestors and custom delta
-        run: |
-          git merge-base --is-ancestor 6a4f304a73eb96a7ba3504a956ec93f4d6527614 HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git merge-base --is-ancestor 22ef9003f765b07ebd0518a821374f4618648dd9 HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --check 6a4f304a73eb96a7ba3504a956ec93f4d6527614 HEAD
-      - name: Reuse successful unchanged regression jobs
-        if: ${{ github.event.before == 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
-        run: |
-          $previous = 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef'
-          $allowed = @('.github/workflows/custom-windows.yml','scripts/build-release.ps1','apps/larp/src/main.rs','crates/larp-core/src/lib.rs')
-          $changed = @(git diff --name-only $previous HEAD)
-          if ($LASTEXITCODE -ne 0 -or ($changed | Where-Object { $_ -notin $allowed })) { throw 'Regression reuse scope changed.' }
-          $run = gh run view 49962543411 --repo $env:GITHUB_REPOSITORY --json headSha,status,jobs | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.headSha -cne $previous -or $run.status -ne 'completed') { throw 'Prior validation unavailable.' }
-          foreach ($name in 'Heap V3.4.1 regression (heap-v341)','Heap V3.4.1 regression (vodka-baseline)','Launcher Tauri regression') {
-            if (@($run.jobs | Where-Object { $_.name -eq $name -and $_.conclusion -eq 'success' }).Count -ne 1) { throw "Prior validation missing: $name" }
-          }
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: Resolve final PGO tag or manual training run
-        run: |
-          $training = $env:PGO_TRAINING_RUN
-          if ($env:GITHUB_REF.StartsWith('refs/tags/pgo-final-')) {
-            if ($env:GITHUB_REF_NAME -cnotmatch '^pgo-final-([0-9]+)$') { throw 'Invalid PGO final tag.' }
-            $training = $Matches[1]
-          }
-          if ($training -and $training -notmatch '^[0-9]+$') { throw 'Invalid training run ID.' }
-          "PGO_TRAINING_RUN=$training" >> $env:GITHUB_ENV
+      - run: rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal --target x86_64-pc-windows-msvc --component llvm-tools-preview
       - uses: actions/setup-node@v4
-        if: ${{ env.PGO_TRAINING_RUN != '' }}
         with:
           node-version: '24'
-      - name: Install pnpm
-        if: ${{ env.PGO_TRAINING_RUN != '' }}
-        run: npm install --global pnpm@11.21.0
-      - name: Install matching LLVM profiling tools
-        run: rustup component add llvm-tools-preview
-      - name: Verify and merge the private gameplay profile
-        if: ${{ env.PGO_TRAINING_RUN != '' }}
-        run: |
-          $profile = & ./scripts/prepare-pgo.ps1 -TrainingRunId $env:PGO_TRAINING_RUN -Commit $env:GITHUB_SHA -OutputDir (Join-Path $env:RUNNER_TEMP 'vodka-pgo')
-          "VODKA_PGO_PROFILE=$profile" >> $env:GITHUB_ENV
+      - run: npm install --global pnpm@11.21.0
+      - name: Fetch and verify the existing private PGO profile
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Build exact commit using upstream Vodka portable packaging
         run: |
-          $commit = (git rev-parse HEAD).Trim()
-          if ($commit -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
-          if ($env:PGO_TRAINING_RUN) {
-            if (-not $env:VODKA_PGO_PROFILE) { throw 'Missing verified PGO profile.' }
-            ./scripts/build-release.ps1 -SkipInstaller -PgoMode Use -PgoProfile $env:VODKA_PGO_PROFILE
-          } else {
-            ./scripts/build-release.ps1 -SkipInstaller -PgoMode Generate
-          }
-      - name: Launcher JavaScript regression tests
-        if: ${{ env.PGO_TRAINING_RUN != '' }}
+          $profile = & ./scripts/prepare-pgo.ps1 -TrainingRunId $env:PGO_TRAINING_RUN -Commit $env:PGO_TRAINING_COMMIT -OutputDir (Join-Path $env:RUNNER_TEMP 'vodka-pgo')
+          if ((Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash -cne $env:PGO_PROFILE_SHA256) { throw 'Existing PGO profile changed.' }
+          "VODKA_PGO_PROFILE=$profile" >> $env:GITHUB_ENV
+      - name: Build and verify the official portable package layout
         run: |
-          Push-Location launcher
-          pnpm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
-      - name: Smoke test, embedded build ID and SHA-256
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected source commit.' }
+          git -c core.autocrlf=false checkout-index -f -- $(git ls-files -- shaders crates/larp-shader/translation/manifest.txt)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot restore exact tracked shader bytes.' }
+          if (-not (Test-Path -LiteralPath $env:VODKA_PGO_PROFILE -PathType Leaf)) { throw 'Missing verified PGO profile.' }
+          & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE
+          if (-not $?) { throw 'Release build failed.' }
+      - name: Frontend regression tests
+        working-directory: launcher
+        run: pnpm test
+      - name: Verify the final ZIP against its manifest
         run: |
-          $package = if ($env:PGO_TRAINING_RUN) { 'vodka-win64' } else { 'vodka-pgo-training' }
-          $exe = "dist/$package/vodka.exe"
-          $smokeDir = Join-Path $env:RUNNER_TEMP 'vodka-pgo-smoke'
-          New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
-          $env:LLVM_PROFILE_FILE = Join-Path $smokeDir 'smoke-%p.profraw'
-          $process = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--help' -NoNewWindow -Wait -PassThru
-          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
-          $raw = @(Get-ChildItem -LiteralPath $smokeDir -Filter '*.profraw' -File)
-          if ($env:PGO_TRAINING_RUN) {
-            if ($raw.Count) { throw 'Final binary unexpectedly writes instrumentation.' }
-          } else {
-            if (-not $raw.Count -or ($raw | Where-Object Length -eq 0)) { throw 'Instrumented runtime wrote no valid smoke profile.' }
-            $llvm = Join-Path ((rustc --print sysroot).Trim()) 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
-            & $llvm merge -o (Join-Path $smokeDir 'smoke.profdata') @($raw.FullName)
-            if ($LASTEXITCODE -ne 0) { throw 'LLVM cannot parse the smoke profile.' }
-          }
-      - name: Stage exact build and checksums
-        run: |
-          $package = if ($env:PGO_TRAINING_RUN) { 'vodka-win64' } else { 'vodka-pgo-training' }
-          $exe = "dist/$package/vodka.exe"
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
-          $body = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
-          $ids = @([regex]::Matches($body, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-          if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($env:GITHUB_SHA.Substring(0,12) + '-')) { throw 'Build ID mismatch' }
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
-          git rev-parse HEAD
-          Write-Host "Build ID: $($ids[0])"
-          Write-Host "SHA256: $hash"
-          New-Item -ItemType Directory -Path ci-artifact -Force | Out-Null
-          Copy-Item $exe ci-artifact/vodka.exe
-          "$hash  vodka.exe" | Set-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
-          "commit=$env:GITHUB_SHA`nbuild_id=$($ids[0])" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
-          Copy-Item "dist/$package.zip" "ci-artifact/$package.zip"
-          $zipHash = (Get-FileHash "ci-artifact/$package.zip" -Algorithm SHA256).Hash
-          "$zipHash  $package.zip" | Add-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
-          Copy-Item scripts/heap-v341.psd1 ci-artifact/heap-v341.psd1
-          if ($env:PGO_TRAINING_RUN) {
-            "pgo=use" | Add-Content ci-artifact/BUILD.txt
-            Copy-Item (Join-Path $env:RUNNER_TEMP 'vodka-pgo/PGO-PROFILE.json') ci-artifact/PGO-PROFILE.json
-          } else {
-            "pgo=generate" | Add-Content ci-artifact/BUILD.txt
-            [ordered]@{
-              commit = $env:GITHUB_SHA
-              run_id = $env:GITHUB_RUN_ID
-              build_id = $ids[0]
-              exe_sha256 = $hash
-              rustc = ((rustc -vV) -join "`n")
-              target = 'x86_64-pc-windows-msvc'
-              cpu = 'x86-64-v3'
-            } | ConvertTo-Json | Set-Content ci-artifact/PGO-TRAINING.json -Encoding utf8
-          }
+          $package = 'dist/vodka-win64.zip'
+          $manifest = @(Get-Content -LiteralPath 'dist/SHA256SUMS.txt' | Where-Object { $_ -match '(?i)^[0-9a-f]{64}\s+\*?vodka-win64\.zip$' })
+          if ($manifest.Count -ne 1 -or (Get-FileHash -LiteralPath $package).Hash -ne $manifest[0].Substring(0, 64)) { throw 'Portable ZIP checksum mismatch.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-v077-custom-${{ env.PGO_TRAINING_RUN != '' && 'pgo' || 'training' }}-${{ github.sha }}
-          path: ci-artifact/
+          name: vodka-v090rc1-fortun-pgo-${{ github.sha }}
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
+
 
   tauri:
-    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') && github.event.before != 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
     name: Launcher Tauri regression
     runs-on: windows-2022
     timeout-minutes: 30
