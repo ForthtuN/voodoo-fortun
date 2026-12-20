@@ -100,8 +100,6 @@ pub(super) fn give<T: Send + 'static>(
         }
         alive[3].fetch_sub(evicted.len() as u64, Ordering::Relaxed);
         alive[4].fetch_sub(bytes, Ordering::Relaxed);
-        alive[1].fetch_sub(evicted.len() as u64, Ordering::Relaxed);
-        alive[2].fetch_sub(bytes, Ordering::Relaxed);
     }
 
     let frame = crate::frame::current();
@@ -116,8 +114,9 @@ pub(super) fn give<T: Send + 'static>(
         pressured.extend(chunks.extract_if(.., |(chunk, _)| is_card(chunk)));
     }
     spare.surplus.park(chunks, frame, |size| matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK), &is_card);
-    if chunks.len() != count {
-        alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
+    let retained = count - chunks.len() - pressured.len();
+    if retained != 0 {
+        alive[3].fetch_add(retained as u64, Ordering::Relaxed);
         alive[4].fetch_add(spare.bytes + spare.surplus.bytes - bytes, Ordering::Relaxed);
     }
     super::SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);

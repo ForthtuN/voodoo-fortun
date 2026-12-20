@@ -16,6 +16,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  upstream-gpu:
+    name: Pristine VODKA 0.9.0 RC1 GPU comparison
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal --target x86_64-pc-windows-msvc
+      - name: Run the identical suite against pristine RC1
+        shell: pwsh
+        run: |
+          git checkout --detach a9189406079d42f53ef37981b7666cd488f23504
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib -- --test-threads=1
+          exit $LASTEXITCODE
+
   test:
     name: Heap V3.4.1 regression (${{ matrix.mode }})
     runs-on: windows-2022
