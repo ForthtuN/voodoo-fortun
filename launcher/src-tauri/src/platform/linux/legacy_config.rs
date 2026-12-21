@@ -131,7 +131,8 @@ pub(crate) fn prior(base: &Path) -> Result<Option<Config>> {
             defaults.linux.game_file.clear();
             parse_legacy_settings(&bytes, defaults)?
         } else {
-            let c: Config = serde_json::from_slice(&bytes)?;
+            let mut c: Config = serde_json::from_slice(&bytes)?;
+            c.migrate_rain_fix();
             c.validate()?;
             c
         };

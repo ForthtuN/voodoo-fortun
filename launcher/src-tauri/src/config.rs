@@ -189,7 +189,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: false,
-            rain_fix: false,
+            rain_fix: true,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
@@ -257,6 +257,9 @@ pub struct Config {
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,
+    // Missing on disk means a pre-0.9.0 save, even though new configs start migrated.
+    #[serde(default, rename = "rainFixDefaultV090")]
+    pub rain_fix_default_v090: bool,
     // The active profile lives in launch + settings.ini. Only inactive copies go in profiles.
     #[serde(rename = "activeProfile", alias = "active_profile")]
     pub active_profile: String,
@@ -275,6 +278,7 @@ impl Default for Config {
             linux: Default::default(),
             paths: Paths::default(),
             launch: LaunchOptions::default(),
+            rain_fix_default_v090: true,
             active_profile: "Default".into(),
             profiles: BTreeMap::new(),
             theme: Theme::default(),
@@ -306,6 +310,16 @@ impl Config {
             }
         }
         changed
+    }
+
+    pub(crate) fn migrate_rain_fix(&mut self) -> bool {
+        if self.rain_fix_default_v090 {
+            return false;
+        }
+        // Older launchers serialized false even when the user never touched Rain Fix.
+        self.launch.rain_fix = true;
+        self.rain_fix_default_v090 = true;
+        true
     }
 
     pub(crate) fn migrate_profiles(&mut self) -> bool {
@@ -369,6 +383,7 @@ impl Config {
                     dirty = true;
                 }
                 dirty |= config.normalize_memory_budgets();
+                dirty |= config.migrate_rain_fix();
                 if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
@@ -645,6 +660,43 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_rain_fix_migrates_once_before_profile_detection() {
+        for json in [r#"{"launch":{"rainFix":false}}"#, r#"{"launch":{}}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            fs::write(base.join("launcher-config.json"), json).unwrap();
+
+            let mut config = Config::load(base).unwrap();
+            assert!(config.launch.rain_fix);
+            assert!(config.rain_fix_default_v090);
+            assert_eq!(config.active_profile, "Default");
+            let saved = Config::read_saved(base).unwrap().unwrap();
+            assert!(saved.launch.rain_fix && saved.rain_fix_default_v090);
+
+            config.launch.rain_fix = false;
+            config.save(base).unwrap();
+            assert!(!Config::load(base).unwrap().launch.rain_fix);
+        }
+    }
+
+    #[test]
+    fn marked_config_preserves_rain_fix_choice() {
+        let fresh = Config::default();
+        assert!(fresh.launch.rain_fix && fresh.rain_fix_default_v090);
+        let dir = tempfile::tempdir().unwrap();
+        for enabled in [false, true] {
+            let json = serde_json::json!({
+                "rainFixDefaultV090": true,
+                "launch": { "rainFix": enabled }
+            });
+            fs::write(dir.path().join("launcher-config.json"), json.to_string()).unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            assert!(loaded.rain_fix_default_v090);
+            assert_eq!(loaded.launch.rain_fix, enabled);
+        }
+    }
 
     #[test]
     fn auto_runtimes_defaults_on_and_round_trips_without_forking_default() {

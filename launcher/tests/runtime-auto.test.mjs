@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Script } from 'node:vm'
 import ts from 'typescript'
-import { runtimeHighlights } from '../src/controls.ts'
+import { runtimeHighlights, segmentedTitleControls } from '../src/controls.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the real plan, scheduler, status/install IPC handlers and Play path.
 // No launcher, network, file writes or wall-clock timers are used.
 const names = ['eligible', 'candidates', 'automaticRuntimeIds', 'createRuntimeAuto', 'selectedRuntimes', 'settingValue',
-  'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes', 'runRuntimeAction',
+  'isNvidiaGpu', 'vendor', 'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes', 'runRuntimeAction',
   'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified']
 const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(functions.length, names.length)
@@ -128,6 +128,34 @@ test('all triggers use the recommended vendor stack and exclude optional and exp
   assert.deepEqual(s.ids('play'), ['sdl'])
   s.boot.platform.runtimeDir = null
   assert.deepEqual(s.ids('change'), [])
+})
+
+test('a saved Frame Warp preference only schedules Latewarp for compatible settings', () => {
+  const s = fixture(['dlss-latewarp'])
+  s.hardware = { vendorId: 0x10de, arch: 'ampere' }
+  s.config.launch.dlssInt8 = 'auto-precision'
+  Object.assign(s.values, { frame_warp: 'on', upscaler: 'off' })
+  assert.deepEqual(s.ids('startup'), [])
+  assert.ok(s.selectedRuntimes().optional.some(pkg => pkg.id === 'dlss-latewarp'))
+  for (const alternate of ['fsr', 'xess']) {
+    Object.assign(s.values, { upscaler: alternate, frame_generator: alternate, frame_generation: '2x' })
+    assert.deepEqual(s.ids('play'), [])
+    for (const rate of ['default', 'off']) {
+      s.values.frame_generation = rate
+      assert.deepEqual(s.ids('change'), ['dlss-latewarp'])
+    }
+    for (const generator of ['default', 'dlss']) {
+      s.values.frame_generator = generator
+      for (const { value } of segmentedTitleControls.frame_generation) {
+        s.values.frame_generation = value
+        assert.deepEqual(s.ids('play'), ['dlss-latewarp'])
+      }
+    }
+  }
+  s.hardware = { vendorId: 0x1002, arch: 'rdna3' }
+  Object.assign(s.values, { upscaler: 'fsr', frame_generation: 'off' })
+  assert.deepEqual(s.ids('change'), [])
+  assert.equal(s.values.frame_warp, 'on')
 })
 
 test('suppresses busy, unchecked and unavailable installs, including shader and game processes', () => {

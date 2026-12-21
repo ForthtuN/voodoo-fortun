@@ -373,9 +373,8 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false, retry_after_ms: None, keep_extra_empty: false, precreate_reserved: false },
 ]);
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Buffers placed, buffers given back, and heaps released.
+static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 // Mandatory upload growth misses take this gate; optional precreation only
 // tries it. Never acquire it with POOLS held; existing allocations, piece
@@ -1323,7 +1322,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
                 PRIORITY_STATS[2].fetch_add(1, Ordering::Relaxed);
                 MANDATORY_REDUNDANT_BYTES.fetch_add(size, Ordering::Relaxed);
                 crate::hostmem::heap_of_pieces_gone(kind.place(), size);
-                COUNT[3].fetch_add(1, Ordering::Relaxed);
+                COUNT[2].fetch_add(1, Ordering::Relaxed);
                 let _diag = BackingTiming::new("heaps.upload_release_redundant");
                 drop(heap);
             } else {
@@ -1483,7 +1482,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         }
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
 }
@@ -1564,7 +1563,7 @@ impl Drop for UploadReleaseBatch {
     fn drop(&mut self) {
         for h in self.heaps.drain(..) {
             crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.size);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            COUNT[2].fetch_add(1, Ordering::Relaxed);
             let _diag = BackingTiming::new("heaps.upload_release_heap");
             drop(h);
         }
@@ -1924,7 +1923,7 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
     count(PRE_DISCARDED);
     OPTIONAL_DISCARDED_BYTES.fetch_add(size, Ordering::Relaxed);
     crate::hostmem::heap_of_pieces_gone(Kind::Upload.place(), size);
-    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    COUNT[2].fetch_add(1, Ordering::Relaxed);
     {
         let _diag = BackingTiming::new("heaps.upload_release_heap");
         drop(heap);
@@ -2042,18 +2041,19 @@ fn place_piece(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // Piece::release balances the counters even on attachment failure,
+    // just as in the upstream RC2 backing path.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the live buffer takes a reference it releases on destruction.
+    if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) } {
+        // Destroy the unpublished buffer before its range becomes reusable.
+        drop(buffer);
+        drop(unknown);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(%error, ?kind, size, "upload buffer refused its heap piece, falling back to committed buffers"));
+        return None;
+    }
     Some(buffer)
 }
 
@@ -2067,9 +2067,9 @@ pub(crate) fn counts() -> [u64; 5] {
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
+        0, // Retain the lost-piece field for existing diagnostics.
         heaps,
-        COUNT[3].load(Ordering::Relaxed),
+        COUNT[2].load(Ordering::Relaxed),
     ]
 }
 

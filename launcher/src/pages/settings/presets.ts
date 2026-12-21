@@ -1,7 +1,10 @@
 import { icons, launchFields } from '../../controls'
 import { activeConsoleProfile, needsMoreVram, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus, selectedFrameGenProvider, settingValue, tx } from '../../render'
+import {
+  getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
+  selectedFrameGenProvider, selectedRuntimes, settingValue, tx,
+} from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 
@@ -30,7 +33,8 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
     { enabled: isNvidiaGpu() && !state.config.linux && settingValue('neural_rendering') === 'on',
       id: state.hardware?.arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat', label: t('Neural Rendering') },
-    { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
+    { enabled: selectedRuntimes().recommended.some(pkg => pkg.id === 'dlss-latewarp'),
+      id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     // The frame generator row already offers a single install for its entire stack.

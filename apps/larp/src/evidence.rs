@@ -379,7 +379,7 @@ mod tests {
             ("LARP_VIGNETTE", "off"),
             ("LARP_DISPLAY_MODE", "fullscreen"),
             ("LARP_WEATHER", "storm"),
-            ("LARP_RAIN_FIX", "on"),
+            ("LARP_RAIN_FIX", " On "),
             ("LARP_EVIDENCE_TEST_SOURCE_FALLBACK", "1"),
         ];
         options(ini, &env, Console::SeriesX).unwrap()
@@ -457,9 +457,12 @@ mod tests {
     fn weather_combinations_and_missing_inputs() {
         for (fix, label) in [
             (None, "track"),
+            (Some("0"), "off"),
             (Some("1"), "on"),
-            (Some("off"), "off"),
-            (Some("true"), "on"),
+            (Some("OFF"), "off"),
+            (Some("on"), "on"),
+            (Some(" False "), "off"),
+            (Some("tRuE"), "on"),
         ] {
             let vars = fix.map(|v| vec![("LARP_RAIN_FIX", v)]).unwrap_or_default();
             let text = options("", &vars, Console::SeriesX)

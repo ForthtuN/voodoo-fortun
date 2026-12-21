@@ -173,12 +173,6 @@
   box-shadow:
     inset 0 1px 0 #fff4,
     0 6px 15px -7px #0009;
-  background: #4641d9;
-  color: white;
-}
-.top .rail-link.kofi {
-  background: #72a4f2;
-  color: #202020;
 }
 .top .rail-link > * {
   transform: skewX(12deg);
@@ -198,11 +192,13 @@
   text-transform: uppercase;
   font: italic 800 12px/1.1 var(--font-sans);
 }
+.top .rail-link.website strong {
+  text-transform: none;
+}
 .top .rail-link-text small {
   font: 600 11px/1.1 var(--font-sans);
 }
 .top .rail-link:hover {
-  filter: brightness(1.12);
   transform: skewX(var(--sk)) translateY(-1px);
 }
 @media (max-width: 1240px) {
@@ -228,9 +224,11 @@
   font-size: 11px;
 }
 .top.compact-links .rail-link-text small,
+.top.support-icons .rail-link:not(.website) .rail-link-text,
 .top.icon-links .rail-link-text {
   display: none;
 }
+.top.support-icons .rail-link:not(.website),
 .top.icon-links .rail-link {
   width: 36px;
   justify-content: center;
@@ -1809,6 +1807,19 @@
   }
   .top.icon-links .brand b {
     display: none;
+  }
+}
+/* The minimum window at 150% zoom leaves about 547 CSS pixels. */
+@media (max-width: 660px) {
+  .top.icon-links {
+    padding-inline: 10px;
+  }
+  .top.icon-links .brand {
+    margin-inline-end: 0;
+  }
+  .top.icon-links .nv {
+    font-size: 14px;
+    padding-inline: 5px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

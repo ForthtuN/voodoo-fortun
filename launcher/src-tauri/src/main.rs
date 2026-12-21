@@ -732,6 +732,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
     ("releases", "https://github.com/skuza-oss/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
+    ("website", "https://vodka.build/"),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),

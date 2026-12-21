@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-fn hardware_fixture() -> hardware::Hardware {
+pub(super) fn hardware_fixture() -> hardware::Hardware {
     hardware::Hardware {
         arch: "unknown".into(),
         os: "Test OS".into(),
@@ -242,7 +242,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
             source,
             text: format!("dir={}", path.display()),
         };
-        history.record(&[LogEvent::new(&line, kind, false)], None);
+        history.record(0, &[LogEvent::new(&line, kind, false)], None);
     }
     let text = report(&config, base, &history, 1, &hardware_fixture());
     for required in [
@@ -311,7 +311,7 @@ fn source_tails_are_bounded_independent_and_chronological() {
                 source,
                 text: format!("line-{i} {}", "🦀".repeat(900)),
             };
-            history.record(&[LogEvent::new(&line, kind, false)], None);
+            history.record(0, &[LogEvent::new(&line, kind, false)], None);
         }
     }
     assert!(history.lines.iter().all(|q| q.len() == MAX_LINES));
@@ -337,11 +337,287 @@ fn source_tails_are_bounded_independent_and_chronological() {
         source: "stdout",
         text: "private".repeat(MAX_LINE_BYTES),
     };
-    history.record(&[LogEvent::new(&huge, Kind::Play, false)], None);
+    history.record(0, &[LogEvent::new(&huge, Kind::Play, false)], None);
     assert!(
         history.lines[Category::Game as usize]
             .back()
             .unwrap()
+            .1
             .contains("omitted")
+    );
+}
+
+fn play_line(history: &mut History, source: &'static str, text: &str, crash: Option<&Crash>) {
+    let line = Line {
+        source,
+        text: text.into(),
+    };
+    history.record(
+        history.attempts,
+        &[LogEvent::new(&line, Kind::Play, false)],
+        crash,
+    );
+}
+
+fn overrides(upscaler: &str) -> settings::Values {
+    settings::Values::from([("upscaler".to_owned(), upscaler.to_owned())])
+}
+
+fn section<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text.find(&format!("\n{name} (current session)\n")).unwrap();
+    let rest = &text[start + 1..];
+    let body = &rest[rest.find('\n').unwrap() + 1..];
+    body.find("\n\n").map_or(body, |end| &body[..end + 1])
+}
+
+#[test]
+fn a_report_keeps_the_failed_attempt_and_its_choices_apart_from_later_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let mut config = Config::default();
+    config.paths.data_dir = base.join("data");
+    config.paths.larp_exe = base.join("vodka.exe");
+    config.launch.mfg_unlocker = base.join("private-dll-name.dll");
+    let mut history = History::default();
+
+    // A crashes as a Series X with DLSS.
+    let a = history.begin(Kind::Play);
+    let mut launch = config.launch.clone();
+    launch.console = "series-x".into();
+    history.snapshot(a, &launch, Some(&overrides("dlss")));
+    play_line(
+        &mut history,
+        "launcher",
+        &format!("Play • {}", config.paths.larp_exe.display()),
+        None,
+    );
+    play_line(
+        &mut history,
+        "stderr",
+        "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1",
+        None,
+    );
+    let crash = crate::process::crash::for_exit(0xc000_0005);
+    play_line(
+        &mut history,
+        "launcher",
+        "The game closed unexpectedly",
+        Some(&crash),
+    );
+    history.end(
+        a,
+        Outcome::Failed("The game closed unexpectedly (0xC0000005)".into()),
+    );
+
+    // B is stopped from the launcher as a Series S with TAA, mouse adjusted.
+    let b = history.begin(Kind::Play);
+    history.snapshot(b, &config.launch, Some(&overrides("taa")));
+    history.adjusted(b, "LARP_MOUSE_RAW_THREAD=0 (TrueKeys)");
+    play_line(&mut history, "stderr", "frame 120 ok", None);
+    history.end(b, Outcome::Stopped);
+
+    // The folders change before the copy. The launch choices are B's.
+    config.paths.data_dir = base.join("other-data");
+    config.paths.larp_exe = base.join("moved").join("vodka.exe");
+    let text = report(&config, base, &history, 100, &hardware_fixture());
+
+    let latest = text.find("Latest attempt: #2 Play, started ").unwrap();
+    let failed = text.find("Last failed attempt: #1 Play, started ").unwrap();
+    assert!(latest < failed, "{text}");
+    let (b_part, a_part) = text[latest..].split_at(failed - latest);
+    assert!(
+        b_part
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(", stopped from the launcher")
+    );
+    assert!(b_part.contains("  Launch settings: same as current\n"));
+    assert!(b_part.contains(r#"  Game overrides: as current except upscaler="taa""#));
+    assert!(b_part.contains("  Adjusted for this launch: LARP_MOUSE_RAW_THREAD=0 (TrueKeys)\n"));
+    let a_head = a_part.lines().next().unwrap();
+    assert!(
+        a_head.ends_with(", failed: The game closed unexpectedly (0xC0000005)"),
+        "{a_head}"
+    );
+    assert!(a_part.contains("  Launch settings: as current except console=\"series-x\"\n"));
+    assert!(a_part.contains(r#"  Game overrides: as current except upscaler="dlss""#));
+    assert!(!a_part.contains("Adjusted for this launch"));
+    assert!(text.contains("Attempts (current session): 2\n"));
+    assert!(text.contains("Last Play failure (current session, attempt #1): {"));
+
+    let game = section(&text, "Game");
+    assert_eq!(
+        game,
+        "-- attempt #1 --\n[stderr] larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1\n\
+         -- attempt #2 --\n[stderr] frame 120 ok\n"
+    );
+    assert!(section(&text, "Launcher").starts_with("-- attempt #1 --\n[launcher] Play • "));
+    assert!(!text.contains("private"));
+    assert!(!text.contains(&base.file_name().unwrap().to_string_lossy().to_string()));
+}
+
+#[test]
+fn an_attempt_that_never_started_shows_its_redacted_error_and_no_choices() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    let n = history.begin(Kind::Play);
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap();
+    history.end(
+        n,
+        Outcome::Failed(format!(
+            "Saving settings: {home}/private/settings.ini: denied"
+        )),
+    );
+    let text = report(
+        &Config::default(),
+        temp.path(),
+        &history,
+        100,
+        &hardware_fixture(),
+    );
+    assert!(text.contains("Latest attempt: #1 Play, started "));
+    assert!(text.contains(", ran 0 s, failed: Saving settings: "));
+    assert!(text.contains("  Launch settings: unavailable\n  Game overrides: unavailable\n"));
+    assert_eq!(
+        text.matches("#1 Play").count(),
+        1,
+        "a failed latest attempt is shown once"
+    );
+    // As everywhere in the report, the home folder is replaced and the rest kept.
+    assert!(text.contains(", failed: Saving settings: <HOME>/private/settings.ini: denied\n"));
+    let user = std::path::Path::new(&home)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(!text.contains(&home) && !text.contains(&user));
+    assert!(text.contains("Last Play failure (current session): none"));
+}
+
+#[test]
+fn lines_keep_the_attempt_given_and_a_failure_message_is_capped() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    let first = history.begin(Kind::Play);
+    let second = history.begin(Kind::Play);
+    // A late line of the first attempt stays with it after the second began.
+    let line = Line {
+        source: "stderr",
+        text: "late line of the first attempt".into(),
+    };
+    history.record(first, &[LogEvent::new(&line, Kind::Play, false)], None);
+    history.end(
+        second,
+        Outcome::Failed("overlong failure ".repeat(SNAPSHOT_BYTES)),
+    );
+    let text = report(
+        &Config::default(),
+        temp.path(),
+        &history,
+        100,
+        &hardware_fixture(),
+    );
+    assert!(text.contains("-- attempt #1 --\n[stderr] late line of the first attempt\n"));
+    let failed = text
+        .lines()
+        .find(|l| l.starts_with("Latest attempt: #2 Play"))
+        .unwrap();
+    assert!(failed.ends_with(" [truncated]"));
+    assert!(failed.len() < SNAPSHOT_BYTES + 200);
+}
+
+#[test]
+fn attempt_markers_fit_the_source_budget_and_never_end_a_section() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    for i in 0..=MAX_LINES {
+        if i % 7 == 0 {
+            history.begin(Kind::Play);
+        }
+        play_line(
+            &mut history,
+            "stdout",
+            &format!("line-{i} {}", "x".repeat(300)),
+            None,
+        );
+    }
+    let text = report(
+        &Config::default(),
+        temp.path(),
+        &history,
+        usize::MAX,
+        &hardware_fixture(),
+    );
+    assert!(text.len() <= REPORT_BYTES);
+    let game = section(&text, "Game");
+    assert!(game.len() <= SOURCE_BYTES, "{}", game.len());
+    assert!(game.starts_with("-- attempt #"));
+    assert!(game.ends_with(&format!("line-{MAX_LINES} {}\n", "x".repeat(300))));
+    let numbers: Vec<u32> = game
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("-- attempt #")?
+                .strip_suffix(" --")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert!(numbers.len() > 1 && numbers.windows(2).all(|w| w[0] + 1 == w[1]));
+    assert_eq!(numbers.last(), Some(&history.attempts));
+}
+
+#[test]
+fn durations_read_in_seconds_minutes_then_hours() {
+    for (secs, text) in [
+        (0, "0 s"),
+        (59, "59 s"),
+        (60, "1 min"),
+        (3599, "59 min"),
+        (3600, "1 h 00 min"),
+        (7385, "2 h 03 min"),
+    ] {
+        assert_eq!(elapsed(Duration::from_secs(secs)), text);
+    }
+}
+
+#[test]
+fn a_shader_preparation_shows_its_launch_choices_but_no_game_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::default();
+    let mut history = History::default();
+    let n = history.begin(Kind::Shaders);
+    history.snapshot(n, &config.launch, None);
+    history.end(n, Outcome::Finished);
+    let text = report(&config, temp.path(), &history, 100, &hardware_fixture());
+    let block = &text[text
+        .find("Latest attempt: #1 Prepare Shaders, started ")
+        .unwrap()..];
+    let block = &block[..block.find("\n\n").unwrap()];
+    assert!(
+        block.lines().next().unwrap().ends_with(", finished"),
+        "{block}"
+    );
+    assert!(block.contains(
+        "
+  Launch settings: same as current"
+    ));
+    assert!(!block.contains("Game overrides"));
+}
+
+#[test]
+fn a_snapshot_lists_only_what_differs_from_the_current_choices() {
+    let then = r#"{"console":"series-x","rt":"hardware","upscaler":"dlss"}"#;
+    assert_eq!(compare(then, Some(then)), "same as current");
+    assert_eq!(compare(then, None), then);
+    assert_eq!(compare("not json", Some(then)), "not json");
+    assert_eq!(
+        compare(
+            then,
+            Some(r#"{"console":"series-s","rt":"hardware","frame_rate":"60"}"#)
+        ),
+        r#"as current except console="series-x", upscaler="dlss", frame_rate not set"#
     );
 }

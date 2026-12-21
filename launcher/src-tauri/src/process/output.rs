@@ -65,6 +65,8 @@ pub(crate) struct Output {
     pub(super) log: File,
     pub(super) status: Status,
     pub(super) history: Arc<Mutex<crate::diagnostics::History>>,
+    /// The diagnostics attempt this operation belongs to.
+    pub(super) attempt: u32,
 }
 
 impl Output {
@@ -87,7 +89,7 @@ impl Output {
         self.history
             .lock()
             .unwrap()
-            .record(&events, self.status.crash.as_ref());
+            .record(self.attempt, &events, self.status.crash.as_ref());
         let _ = self.app.emit("process-log", &events);
     }
 

@@ -2874,6 +2874,52 @@ mod tests {
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
     }
 
+    #[test]
+    fn live_lightbar_recovers_from_malformed_text_without_a_restart() {
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *LIVE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *TITLE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        let _reset = Reset;
+
+        // The start-up path parses the same text.
+        assert_eq!(parse_lightbar_color("#aBcDeF"), Some([0xab, 0xcd, 0xef]));
+        assert_eq!(parse_lightbar_color("aBcDeF"), Some([0xab, 0xcd, 0xef]));
+
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(title_presets::LIGHTBAR_RED);
+        set_live_lightbar(Some("#112233"));
+        assert_eq!(lightbar(), Some([0x11, 0x22, 0x33]));
+        // Malformed text is refused without a panic and hands the bar back to
+        // the title; the next valid colour applies at once.
+        for bad in [
+            "ab\u{20ac}d",
+            "#ab\u{20ac}d",
+            "#+1+1+1",
+            "+1+1+1",
+            "#abc",
+            "#aBcDeF0",
+            "#gggggg",
+        ] {
+            set_live_lightbar(Some(bad));
+            assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED), "{bad}");
+            set_live_lightbar(Some("#aBcDeF"));
+            assert_eq!(lightbar(), Some([0xab, 0xcd, 0xef]), "after {bad}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn live_trigger_intensity_scales_and_releases_active_effects() {

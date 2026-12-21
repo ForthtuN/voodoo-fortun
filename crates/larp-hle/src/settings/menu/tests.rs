@@ -445,7 +445,7 @@ fn upscaler_mode_default_resets_without_baking_in_the_profile() {
 
 #[test]
 fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
-    if !isolated(&[]) { return }
+    if !isolated(&[("LARP_RAIN_FIX", " On ")]) { return }
     let mut s = open_menu();
     s.path = std::env::temp_dir().join(format!("larp-rain-menu-{}.ini", std::process::id()));
     let contents = "[picture]\nrain_fix = default\n; keep\n";
@@ -459,6 +459,7 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
     for (pick, expected) in [(Some(1), Some(true)), (Some(0), Some(false)), (None, None)] {
         change(&mut s, i, pick);
         assert_eq!(crate::settings::rain_fix(), expected);
+        assert_eq!(change::effective(&s, &s.opts[i]), Some(if pick == Some(0) { 0.0 } else { 1.0 }));
         let saved = std::fs::read_to_string(&s.path).unwrap();
         assert!(saved.contains("; keep"));
         let reread = crate::settings::options(&s.path, &file::File::parse(&saved));

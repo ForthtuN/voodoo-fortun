@@ -455,6 +455,88 @@ fn sdk_recovery_correlates_the_current_host_failure_with_the_final_xdxr_throw() 
 }
 
 #[test]
+fn tile_layout_failure_surfaces_the_repair_instead_of_a_crash_card() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+
+    let guidance = "Incompatible lighting-tile shaders: restore vodka.exe and shader-replace/ together.";
+    let error = format!("Error: {guidance} Folder path. Affected files: example.compute.dxil");
+    for kind in [Kind::Play, Kind::Shaders] {
+        let mut report = RunReport {
+            #[cfg(unix)]
+            exit: ExitStatus::from_raw(1 << 8),
+            #[cfg(windows)]
+            exit: ExitStatus::from_raw(1),
+            pid: 0,
+            started: 0,
+            unknown_prepare: false,
+            compatibility_mode: false,
+            diagnostics: diagnostics_for(kind, &[&error, "Stack backtrace:", "  0: example"]),
+        };
+        let diagnose = |report: &RunReport| diagnose_exit(kind, report, Path::new(""), Path::new(""), None);
+        let (message, hint, crash) = diagnose(&report);
+        assert_eq!(message, guidance);
+        assert!(hint.is_none() && crash.is_none());
+        for lines in [vec![&*error, "Error: another failure"], vec![&*error, THROW]] {
+            report.diagnostics = diagnostics_for(kind, &lines);
+            assert_ne!(diagnose(&report).0, guidance);
+        }
+    }
+}
+
+#[test]
+fn shader_pack_preflight_skips_dev_and_custom_packs() {
+    use crate::pcsetup::shader_pack_warning;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = Config::default();
+    config.paths.shader_replace.clear();
+    let dir = root.join("shader-replace");
+    fs::create_dir(&dir).unwrap();
+    assert!(shader_pack_warning(&config, root, "dev").is_none());
+    let warning = shader_pack_warning(&config, root, "release").unwrap();
+    assert!(warning.contains("Cannot verify") && warning.contains("matching release"));
+    config.paths.shader_replace = root.join("custom");
+    assert!(shader_pack_warning(&config, root, "release").is_none());
+    config.paths.shader_replace = dir.clone();
+    assert_eq!(shader_pack_warning(&config, root, "release"), Some(warning));
+    fs::create_dir(dir.join(".vodka-build")).unwrap();
+    assert!(shader_pack_warning(&config, root, "release").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set VODKA_SHADER_REPLACE_DIR to the unpacked v0.9.0 release pack"]
+fn release_preflight_pairs_the_actual_pack_with_the_selected_core() {
+    use crate::pcsetup::shader_pack_warning;
+    let dir = PathBuf::from(std::env::var_os("VODKA_SHADER_REPLACE_DIR").unwrap());
+    let root = dir.parent().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let launcher = "123456789abc-20261220123456";
+    let mut config = Config::default();
+    config.paths.shader_replace.clear();
+    config.paths.larp_exe.clear();
+    assert!(shader_pack_warning(&config, root, launcher).is_none());
+    config.paths.larp_exe = temp.path().join("vodka.exe");
+    for (stamp, expected) in [
+        (launcher, None),
+        ("da4549a76632-20261219050901", Some("v0.8.1")),
+        ("dev", Some("custom/dev")),
+    ] {
+        fs::write(&config.paths.larp_exe, format!("MZ\0VODKA-BUILD-ID:{stamp};")).unwrap();
+        let warning = shader_pack_warning(&config, root, launcher);
+        if let Some(detail) = expected {
+            let warning = warning.unwrap();
+            assert!(warning.contains(detail) && warning.contains("horizontal shadow striping"));
+        } else {
+            assert!(warning.is_none(), "{warning:?}");
+        }
+    }
+}
+
+#[test]
 fn matching_crash_file_suppresses_plain_startup_recovery() {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
@@ -860,4 +942,197 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("internal VODKA error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
+}
+
+// #4897, as emitted by the loader (the launcher adds "[stderr]" later).
+const RTSS_AV: &[&str] = &[
+    "larp: unhandled exception 0xc0000005 at 0x7ffb522b0000 (execute 0x7ffb522b0000: nothing mapped there)",
+    "  rax 0x7ffb52280180 rbx 0x0 rcx 0x269d89a5d50 rdx 0x269d21feb20 rsi 0x269d89a5d50 rdi 0x269d21feb20 rsp 0xe73fbf6338 rbp 0xe73fbf6440",
+    "  r8 0x505bc r9 0xe73fbf6490 r10 0x13 r11 0xe73fbf6290 r12 0x269c021f058",
+    "  #0  0x7ffb522b0000",
+    "  #1  NvPresent64.dll+0x3844e",
+    "  #2  NvPresent64.dll+0x388d1",
+    "  #3  RTSSHooks64.dll+0x71ffb",
+    "  #4  sl.dlss_g.dll+0x6756c",
+    "  #5  sl.dlss_g.dll+0x4fd25",
+    "  #6  sl.dlss_g.dll+0x550ab",
+    "  #7  sl.interposer.dll+0x29158",
+    "  #8  vodka.exe+0xd38bef",
+];
+
+#[test]
+fn rtss_frames_are_bounded_and_separate_from_title_output() {
+    let mut lines = RTSS_AV.to_vec();
+    lines.push("  title said: loading");
+    let d = diagnostics(&lines);
+    assert_eq!(d.stack.frames.len(), 8);
+    assert_eq!(d.stack.frames[0], "0x7ffb522b0000");
+    assert_eq!(d.stack.frames[7], "sl.interposer.dll+0x29158");
+    assert!(d.stack.rtss_dlss_fg());
+    assert_eq!(
+        d.fault,
+        [
+            RTSS_AV[0].strip_prefix("larp: ").unwrap(),
+            "title said: loading"
+        ]
+    );
+    lines.push("larp: unhandled exception 0xc0000005 at other.dll+0x12");
+    lines.push("  #0  other.dll+0x12");
+    assert_eq!(diagnostics(&lines).stack.frames, ["other.dll+0x12"]);
+}
+
+#[test]
+fn rtss_requires_a_real_unhandled_stack_in_order() {
+    let first = RTSS_AV[0].replace("unhandled", "first-chance");
+    let mut lines = RTSS_AV.to_vec();
+    lines[0] = &first;
+    assert!(diagnostics(&lines).stack.frames.is_empty());
+    lines.insert(0, RTSS_AV[0]);
+    assert!(diagnostics(&lines).stack.frames.is_empty());
+    for replacement in [
+        "  #3  other.dll+0x71ffb",
+        "  #3  FakeRTSSHooks64.dll+0x71ffb",
+        "  #3  RTSSHooks64.dll+0xNO",
+        "  #3  RTSSHooks64.dll+0x71ffb (quoted)",
+        "  #8  RTSSHooks64.dll+0x71ffb",
+        "  title said: #3  RTSSHooks64.dll+0x71ffb",
+        "INFO title: #3  RTSSHooks64.dll+0x71ffb",
+    ] {
+        let mut lines = RTSS_AV.to_vec();
+        lines[6] = replacement;
+        assert!(!diagnostics(&lines).stack.rtss_dlss_fg(), "{replacement}");
+    }
+    for module in ["sl.dlss_g.dll", "NvPresent64.dll"] {
+        let other = RTSS_AV.join("\n").replace(module, "other.dll");
+        assert!(
+            !diagnostics(&other.lines().collect::<Vec<_>>())
+                .stack
+                .rtss_dlss_fg()
+        );
+    }
+}
+
+#[cfg(windows)]
+fn rtss_report(exit: u32, lines: &[&str]) -> RunReport {
+    use std::os::windows::process::ExitStatusExt;
+    RunReport {
+        exit: ExitStatus::from_raw(exit),
+        pid: 42,
+        started: 17,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: diagnostics(lines),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rtss_play_advice_preserves_unmapped_site_and_real_codes() {
+    let empty = Path::new("");
+    let mut lines = RTSS_AV.to_vec();
+    lines[6] = "  #3  rtssHOOKS64.DLL+0x71ffb";
+    lines.push("  title said: os error 1455");
+    for exit in [0xc0000005, 0xc0000409] {
+        let report = rtss_report(exit, &lines);
+        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        let card = serde_json::to_value(card.unwrap()).unwrap();
+        assert_eq!(card["id"], "rtss-dlss-fg");
+        assert_eq!(card["exitCode"], exit);
+        if exit == 0xc0000409 {
+            assert_eq!(card["exceptionCode"], 0xc0000005_u32);
+        } else {
+            assert!(card["exceptionCode"].is_null());
+        }
+        assert!(card["faultingModule"].is_null() && card["faultingOffset"].is_null());
+        assert!(message.contains("RTSS") && message.contains("vodka.exe"));
+        assert!(
+            message.contains("MSI Afterburner") && message.contains("disabling Frame Generation")
+        );
+        assert!(!message.contains("pagefile") && !message.contains("Unlock"));
+        assert_eq!(message.lines().next().unwrap(), card["likelyCause"]);
+        let (message, _, card) = diagnose_exit(Kind::Shaders, &report, empty, empty, None);
+        assert!(card.is_none() && !message.contains("RTSS"));
+    }
+    for (exit, header) in [(1, RTSS_AV[0]), (0xc0000005, BREAK)] {
+        lines[0] = header;
+        let report = rtss_report(exit, &lines);
+        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        assert_ne!(card.unwrap().id, "rtss-dlss-fg");
+        assert!(!message.contains("RTSS"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rtss_fallback_requires_same_child_fault_and_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("7952987A");
+    fs::create_dir(&data).unwrap();
+    let log = data.join("crashes.log");
+    let record = RTSS_AV.join("\n");
+    let classify = |lines: &[&str]| {
+        let report = rtss_report(0xc0000409, lines);
+        let (message, _, card) =
+            diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""), None);
+        let matched = card.unwrap().id == "rtss-dlss-fg";
+        assert_eq!(matched, message.contains("RTSS"));
+        matched
+    };
+    fs::write(
+        &log,
+        format!("unix time 16, process 42\n{record}\nunix time 18, process 142\n{record}"),
+    )
+    .unwrap();
+    assert!(!classify(&[]));
+    assert!(!classify(&RTSS_AV[..1]));
+    fs::write(
+        &log,
+        format!("unix time 18, process 42\n{record}\nunix time 19, process 142\n{BREAK}"),
+    )
+    .unwrap();
+    assert!(classify(&[]));
+    assert!(classify(&RTSS_AV[..1]));
+    assert!(classify(&RTSS_AV[..6]));
+    assert!(!classify(&[
+        "larp: unhandled exception 0xc0000005 at other.dll+0x12"
+    ]));
+    assert!(!classify(&[RTSS_AV[0], "  #0  other.dll+0x12"]));
+    fs::write(
+        &log,
+        format!("unix time 18, process 42\n{record}\nunix time 19, process 42\n{BREAK}"),
+    )
+    .unwrap();
+    assert!(!classify(&[]));
+}
+
+#[test]
+fn rtss_short_stack_stops_collecting_at_first_non_frame_line() {
+    let lines = [
+        RTSS_AV[0],
+        RTSS_AV[1],
+        RTSS_AV[2],
+        RTSS_AV[3],
+        RTSS_AV[4],
+        RTSS_AV[5],
+        "other thread dump:",
+        RTSS_AV[6],
+        RTSS_AV[7],
+    ];
+    let d = diagnostics(&lines);
+    assert_eq!(d.stack.frames.len(), 3);
+    assert!(!d.stack.rtss_dlss_fg());
+}
+
+#[test]
+fn zlib_rpf_assert_offsets_diagnose_as_corrupted_rpf() {
+    for offset in ["0x1330a44", "0x1330a4a"] {
+        let tail = format!(
+            "unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+{offset}"
+        );
+        let message = diagnose_run(Kind::Play, Some(0x8000_0003u32 as i32), None, &tail);
+        assert!(
+            message.contains("Corrupted or truncated .rpf archive"),
+            "{offset}: {message}"
+        );
+    }
 }

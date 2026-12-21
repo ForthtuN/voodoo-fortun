@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-v090rc1-fortun]
+    branches: [work/vodka-v090rc2-fortun]
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ env:
 
 jobs:
   upstream-gpu:
-    name: Pristine VODKA 0.9.0 RC1 GPU comparison
+    name: Pristine VODKA 0.9.0 RC2 GPU comparison
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -26,10 +26,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal --target x86_64-pc-windows-msvc
-      - name: Run the identical suite against pristine RC1
+      - name: Run the identical suite against pristine RC2
         shell: pwsh
         run: |
-          git checkout --detach a9189406079d42f53ef37981b7666cd488f23504
+          git checkout --detach 1066fa2b18151d5fef750e64839d47a477320fbc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib -- --test-threads=1
           exit $LASTEXITCODE
@@ -59,11 +59,11 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - name: Check both source ancestors and custom delta
         run: |
-          git merge-base --is-ancestor a9189406079d42f53ef37981b7666cd488f23504 HEAD
+          git merge-base --is-ancestor 1066fa2b18151d5fef750e64839d47a477320fbc HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git merge-base --is-ancestor 18ed43dc9b67b97da0b21523648676093f0ef63d HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --check a9189406079d42f53ef37981b7666cd488f23504 HEAD
+          git diff --check 1066fa2b18151d5fef750e64839d47a477320fbc HEAD
       - name: Exact production flags with independent master switch
         run: |
           $profile = Import-PowerShellDataFile ./scripts/heap-v341.psd1
@@ -87,7 +87,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   release:
-    name: Vodka 0.9.0 RC1 portable with verified reused PGO
+    name: Vodka 0.9.0 RC2 portable with verified reused PGO
     # The historic profile is private in a draft. The job exposes only the resulting package.
     permissions:
       contents: write
@@ -125,10 +125,10 @@ jobs:
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected source commit.' }
           if (-not (Test-Path -LiteralPath $env:VODKA_PGO_PROFILE -PathType Leaf)) { throw 'Missing verified PGO profile.' }
-          $official = Join-Path $env:RUNNER_TEMP 'vodka-official-v0.9.0-rc.1.zip'
-          curl.exe --fail --location --silent --show-error https://github.com/skuza-oss/vodka/releases/download/v0.9.0-rc.1/vodka-win64.zip --output $official
+          $official = Join-Path $env:RUNNER_TEMP 'vodka-official-v0.9.0-rc.2.zip'
+          curl.exe --fail --location --silent --show-error https://github.com/skuza-oss/vodka/releases/download/v0.9.0-rc.2/vodka-win64.zip --output $official
           if ($LASTEXITCODE -ne 0) { throw 'Official RC1 shader reference could not be downloaded.' }
-          & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE -VerifiedRc1ShaderArchive $official
+          & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE -VerifiedRc2ShaderArchive $official
           if (-not $?) { throw 'Release build failed.' }
       - name: Frontend regression tests
         working-directory: launcher
@@ -140,7 +140,7 @@ jobs:
           if ($manifest.Count -ne 1 -or (Get-FileHash -LiteralPath $package).Hash -ne $manifest[0].Substring(0, 64)) { throw 'Portable ZIP checksum mismatch.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-v090rc1-fortun-pgo-${{ github.sha }}
+          name: vodka-v090rc2-fortun-pgo-${{ github.sha }}
           path: |
             dist/vodka-win64.zip
             dist/SHA256SUMS.txt

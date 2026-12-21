@@ -371,9 +371,8 @@ unsafe impl Send for Pool {}
 static POOLS: [Mutex<Pool>; KINDS] =
     [const { Mutex::new(Pool { heaps: Vec::new(), growth: Growth::Ready }) }; KINDS];
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Buffers placed, buffers given back, heaps released.
+static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn pool(kind: Kind) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner())
@@ -823,7 +822,7 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
 }
@@ -1262,6 +1261,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device and a fresh process for the global heap pool"]
+    fn private_data_failure_rolls_back_card_and_upload_buffers() {
+        use crate::hostmem;
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DDestructionNotifier};
+
+        static RETURNED_AT_DESTRUCTION: AtomicU64 = AtomicU64::new(u64::MAX);
+        unsafe extern "system" fn destroyed(_: *mut c_void) {
+            RETURNED_AT_DESTRUCTION.store(COUNT[1].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live output slot and the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let purpose = hostmem::Pool::Copies;
+        for (kind, state) in [
+            (Kind::Card, D3D12_RESOURCE_STATE_COMMON),
+            (Kind::Upload, D3D12_RESOURCE_STATE_GENERIC_READ),
+        ] {
+            let place = kind.place() as usize;
+            let charged = || hostmem::now().pools[purpose as usize][place];
+            let before = charged();
+            let [placed, returned, ..] = counts();
+            RETURNED_AT_DESTRUCTION.store(u64::MAX, Ordering::Relaxed);
+            let mut address = 0;
+            let failed = buffer_with(&device, kind, purpose, STEP, state, D3D12_RESOURCE_FLAG_NONE, |b, _| {
+                assert_eq!(charged(), before + STEP);
+                let notifier = b.cast::<ID3DDestructionNotifier>().unwrap();
+                // SAFETY: a live buffer and a static callback using no context.
+                unsafe {
+                    address = b.GetGPUVirtualAddress();
+                    notifier.RegisterDestructionCallback(Some(destroyed), std::ptr::null()).unwrap();
+                }
+                Err(E_FAIL.into())
+            });
+            assert!(failed.is_none(), "{kind:?}: caller must fall back");
+            assert_eq!(RETURNED_AT_DESTRUCTION.load(Ordering::Relaxed), returned);
+            assert_eq!(&counts()[..3], &[placed + 1, returned + 1, 0]);
+            assert_eq!(charged(), before);
+            assert!(pool(kind).heaps[0].as_ref().unwrap().empty());
+            let retry = buffer(&device, kind, purpose, STEP, state, D3D12_RESOURCE_FLAG_NONE).unwrap();
+            // SAFETY: the retry is a live buffer on the same heap.
+            assert_eq!(unsafe { retry.GetGPUVirtualAddress() }, address);
+            assert_eq!(charged(), before + STEP);
+            drop(retry);
+            assert_eq!(charged(), before);
+            assert_eq!(&counts()[..3], &[placed + 2, returned + 2, 0]);
+        }
+    }
+
+    #[test]
     fn unsafe_or_invalid_buffer_heap_sizes_keep_automatic_sizing() {
         for raw in ["", "0", "16", "31", "33", "129", "-32", "32MB", "18446744073709551616"] {
             let card = card_heap_override(raw);
@@ -1347,7 +1398,7 @@ impl Piece {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `buffer_with`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
             give(piece.kind, piece.heap, piece.at, piece.len);
@@ -1395,6 +1446,23 @@ pub(crate) fn buffer(
     if kind == Kind::Upload && tuned_upload() {
         return backing_v341::buffer(device, backing_v341::Kind::Upload, pool, size, state, flags);
     }
+    buffer_with(device, kind, pool, size, state, flags, |buffer, owner| {
+        // SAFETY: a live buffer, which takes a reference until destruction.
+        unsafe { buffer.SetPrivateDataInterface(&KEY, owner) }
+    })
+}
+
+// Adapted from larp-more-better v0.8.0 b72e757d06 (GPL-3.0-or-later).
+#[track_caller]
+fn buffer_with(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    attach: impl FnOnce(&ID3D12Resource, &IUnknown) -> windows::core::Result<()>,
+) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
@@ -1439,18 +1507,20 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // Piece::release balances both counters even on attachment failure.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = attach(&buffer, &unknown) {
+        // No caller has seen this resource. Destroy it before the last
+        // reference to its piece can make the range available again.
+        drop(buffer);
+        drop(unknown);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(
+            %error, ?kind, size, "placed buffer refused its heap piece, falling back to committed buffers"
+        ));
+        return None;
+    }
     Some(buffer)
 }
 
@@ -1537,9 +1607,9 @@ pub(crate) fn counts() -> [u64; 5] {
     let mut counts = [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
+        0, // Retain the lost-piece field for existing diagnostics.
         heaps,
-        COUNT[3].load(Ordering::Relaxed),
+        COUNT[2].load(Ordering::Relaxed),
     ];
     if tuned_upload() {
         for (total, tuned) in counts.iter_mut().zip(backing_v341::counts()) {

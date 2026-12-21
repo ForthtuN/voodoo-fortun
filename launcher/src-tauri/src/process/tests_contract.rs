@@ -67,6 +67,7 @@ fn play() -> Env {
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
+        ("LARP_RAIN_FIX", "1"),
     ]);
     env
 }
@@ -155,7 +156,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         vsync: true,
         async_compute: false,
         weather_fix: true,
-        rain_fix: true,
+        rain_fix: false,
         gpu_crash_diagnostics: true,
         ds_input: PlayStationInput::Sdl,
         ds_triggers: false,
@@ -242,7 +243,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
         ("LARP_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X"),
         ("LARP_PERF_OVERLAY", "1"),
-        ("LARP_RAIN_FIX", "1"),
+        ("LARP_RAIN_FIX", "0"),
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
         ("LARP_WEATHER_FIX", "1"),

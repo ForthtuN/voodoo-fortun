@@ -104,13 +104,13 @@ expect_proton() {
     fi
 }
 reject 'Install GE-Proton' env -u PROTONPATH bash "$run" --print-env --config
+install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton-custom"
 expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
 install_fake_proton "$system/GE-Proton11-15"
 expect_proton "$system/GE-Proton11-15" warn
-install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental"
 install_fake_proton "$system/GE-Proton11-16"
 expect_proton "$system/GE-Proton11-16"
 install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"

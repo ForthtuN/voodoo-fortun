@@ -6,6 +6,7 @@ Frame Warp stays off by default. Turn it on with `frame_warp = on` in `settings.
 
 ## Attribution
 
+- The single-plane Frame Warp guard is adapted from [lixonik's work](https://github.com/skuza-oss/vodka/pull/2808).
 - The online axis calibrator and trust gate are ported from `chasmlol/reflex2-framewarp-reshade`.
 - The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for VODKA's presentation path.
 - The stick velocity predictor, the mouse slow-pan smoother, warp timing normalization, the slow-turn fade, the eased calibrator weight and the enabled-mode defaults are adapted from [tomk134/vodka-fw Build 21](https://github.com/tomk134/vodka-fw/blob/0ede3b2/patches/vodka-v0.7.3-framewarp.patch) (commit `0ede3b2`) by tomk134 (`tomgks#1371` on Fluxer). Both tomk134 sources are GPL-3.0-or-later, the same license as VODKA.
@@ -54,6 +55,7 @@ With Frame Warp enabled, press **F9** until the full overlay appears. Check the 
 | `Off with frame generation` | DLSS-G is running and `LARP_FRAME_WARP_WITH_FG=0`. |
 | `Warp rejected` | Streamline refused the distortion field. The warp pauses under DLSS-G until a resize. |
 | `Off while stretched` | The picture is stretched to the window, which bypasses the warp. |
+| `Off without UI plane` | At the 4K preset, the title normally presents the HUD and scene on a single plane. Without a separate UI plane, Frame Warp pauses to keep the HUD still. |
 
 ## Frame generation
 

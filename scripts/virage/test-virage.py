@@ -63,6 +63,19 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cmp.artifact(lane / "..", outside, "A")
 
+    def test_artifact_still_checks_the_original_root_for_links(self):
+        root = self.root / "private"
+        root.mkdir()
+        evidence = root / "evidence.json"
+        evidence.write_bytes(b"{}")
+        alias = self.root / "linked"
+        try:
+            alias.symlink_to(root, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"directory links unavailable: {error}")
+        with self.assertRaisesRegex(ValueError, "link or reparse point"):
+            cmp.artifact(alias, evidence.resolve(), "A")
+
     def test_self(self):
         a, b = self.pair()
         for path in (a, a.parent / "A/../A"):

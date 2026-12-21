@@ -62,10 +62,20 @@ export function backendText(source: string): string {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
   }
   if (getLanguage() === 'en') return source
+  // The RTSS notice combines the same translated cause and steps as the Play card.
+  if (source.startsWith('RivaTuner Statistics Server (RTSS) ') && source.includes('\n')) {
+    return source.split('\n').map(line => t(line)).join('\n')
+  }
   const conflict = /^The selected core differs from this installation\. Select (.+)\.$/.exec(source)
   if (conflict) return t('The selected core differs from this installation. Select {0}.', conflict[1])
   const script = /^Missing or linked launcher script: (.+)$/.exec(source)
   if (script) return t('Missing or linked launcher script: {0}', script[1])
+  const widePack = /^(?:Warning: )?shader-replace matches launcher build (\S+) \(9-bit wide-tile format\)\. The selected vodka\.exe (.+)$/.exec(source)
+  if (widePack) {
+    const other = /^is (.+?)\. Mixing tile formats across releases /.exec(widePack[2])
+    if (other) return t('shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.', widePack[1], other[1])
+    if (widePack[2].startsWith('has no matching release stamp (custom/dev build).')) return t('shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.', widePack[1])
+  }
   const incomplete = /^Incomplete bundled shader pack \((\d+) missing\) in (.+)\. This is the shader-replace folder next to the selected vodka\.exe: .*Missing files: (.+)$/.exec(source)
   if (incomplete) return t('Incomplete bundled shader pack ({0} missing) in {1}. Restore the matching pack or select the new vodka.exe in Settings → Launcher → Folders → VODKA core. Missing files: {2}', incomplete[1], incomplete[2], incomplete[3])
   const foreign = /^Warning: found (\d+) foreign file\(s\) in shader-replace(.*?)\. Foreign shader packs .*Open System → Health → Remove foreign shaders to clean it\.$/.exec(source)

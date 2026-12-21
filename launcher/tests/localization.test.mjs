@@ -29,6 +29,21 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('the RTSS crash notice uses the translated Play card text', async () => {
+  const lines = [
+    'RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.',
+    'Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.',
+    'If the game still crashes, try disabling Frame Generation.',
+  ]
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const translated = backendText(lines.join('\n'))
+    assert.equal(translated, lines.map(line => t(line)).join('\n'), lang)
+    for (const line of lines) assert.ok(!translated.includes(line), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Aspect controls and display hints are translated in every locale', async () => {
   const keys = [
     settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,
@@ -54,6 +69,29 @@ test('Benchmark failures keep the exit status and log name in every language', a
     assert.ok(error.includes('exit code: 1') && error.includes('runner-errors.log'), lang)
     assert.doesNotMatch(error, /VIrage failed|Open the run folder/, lang)
     assert.doesNotMatch(backendText('VIrage produced no report' + guidance), /produced no report|Open the run folder/, lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('lighting tile warnings preserve the release IDs and the repair in every locale', async () => {
+  const pack = 'shader-replace matches launcher build 123456789abc-20261220123456 (9-bit wide-tile format). The selected vodka.exe '
+  const old = pack + 'is VODKA v0.8.1 (build da4549a76632-20261219050901). Mixing tile formats across releases causes horizontal shadow striping and broken lighting. Select vodka.exe and shader-replace from the same release.'
+  const custom = pack + 'has no matching release stamp (custom/dev build). A core based on v0.8.1 or older causes horizontal shadow striping with this pack. If shadows or lighting look wrong, restore the official vodka.exe from this release.'
+  const error = 'Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const text of [old, custom, error]) {
+      const message = backendText(text)
+      assert.notEqual(message, text, lang)
+      assert.ok(message.includes('vodka.exe'), lang)
+      if (text !== error) {
+        assert.ok(message.includes('123456789abc-20261220123456'), lang)
+        assert.equal(backendText('Warning: ' + text), message, lang)
+      }
+    }
+    assert.ok(backendText(old).includes('da4549a76632-20261219050901'), lang)
+    assert.ok(backendText(custom).includes('v0.8.1'), lang)
+    assert.ok(backendText(error).includes('shader-replace/'), lang)
   }
   await setLanguage('en', null)
 })
@@ -1109,6 +1147,10 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
     assert.equal(catalog.VODKA, 'VODKA', code)
+    const websiteTitle = 'Open the official VODKA website (vodka.build)'
+    assert.notEqual(catalog['Official website'], 'Official website', code)
+    assert.notEqual(catalog[websiteTitle], websiteTitle, code)
+    assert.match(catalog[websiteTitle], /\bvodka\.build\b/, code)
     for (const { tagline } of PALETTE_PRESETS) {
       assert.notEqual(catalog[tagline], tagline, code + ' untranslated ' + tagline)
     }

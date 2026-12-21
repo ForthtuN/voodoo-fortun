@@ -2402,7 +2402,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2535,13 +2535,16 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    let has_ui_plane = !over.is_empty();
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
-    let path = crate::framewarp::generation_path(p.field_refused);
+    let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
     if crate::framewarp::active() {
         // Say why no warp is recorded under DLSS-G; a recorded one says its own.
         use crate::framewarp::{WarpState, note};
-        if hudless.is_some() && stretch {
+        if !has_ui_plane {
+            note(WarpState::NoUiPlane);
+        } else if hudless.is_some() && stretch {
             note(WarpState::Stretched);
         } else if path.is_none() {
             note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });

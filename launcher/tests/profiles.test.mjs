@@ -36,6 +36,20 @@ function fixture() {
   return app
 }
 
+test('saving a Rain Fix opt-out retains the one-time upgrade marker', async () => {
+  const app = fixture()
+  app.config.rainFixDefaultV090 = true
+  app.boot.defaultLaunch.rainFix = true
+  app.config.launch.rainFix = false
+  let saved
+  app.invoke = async (command, args) => {
+    if (command === 'save_config') saved = args.config
+  }
+  await app.saveConfig()
+  assert.equal(saved.launch.rainFix, false)
+  assert.equal(saved.rainFixDefaultV090, true)
+})
+
 test('changing Default forks on launch or INI edits, leaving global settings and the DLL alone', async () => {
   const launch = fixture()
   launch.config.launch.mfgUnlocker = 'local.dll'

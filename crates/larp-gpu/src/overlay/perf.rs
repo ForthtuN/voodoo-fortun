@@ -745,6 +745,7 @@ mod sampler {
             WarpState::BlockedByFg => ("Incompatible frame generation", true),
             WarpState::FieldRefused => ("Warp rejected", true),
             WarpState::Stretched => ("Off while stretched", false),
+            WarpState::NoUiPlane => ("Off without UI plane", false),
             WarpState::CalibratingMouse => ("Calibrating mouse", false),
             WarpState::Active => return FrameWarp::Active {
                 input_age_ms: fw.age_ms,
@@ -901,6 +902,21 @@ mod sampler {
             s.switch_session(Size::Full as u32);
             assert_eq!(s.view_with(fg, Some(cap)).limiter, cap.limiter());
             assert!(s.view_with(fg, Some(Diagnosis::Measuring)).limiter.is_none());
+        }
+
+        #[test]
+        fn frame_warp_reports_missing_ui_plane_as_non_problem_note() {
+            let stats = crate::framewarp::OverlayStats {
+                state: crate::framewarp::WarpState::NoUiPlane,
+                with_fg: true,
+                gpu_us: 0,
+                age_ms: 0.0,
+                warp_deg: 0.0,
+            };
+            assert_eq!(
+                frame_warp(stats),
+                FrameWarp::Note { text: "Off without UI plane".into(), problem: false }
+            );
         }
 
         #[test]

@@ -197,6 +197,11 @@ impl AtClose {
         self.fills.clear();
     }
 
+    /// Title-memory `(from, to)` source ranges of fills still pending until submission.
+    pub(crate) fn pending_reads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.fills.iter().filter(|&&(_, _, len)| len > 0).map(|&(_, src, len)| (src, src.saturating_add(len)))
+    }
+
     /// Diagnostics builds, at the list's submission: each fill's bytes, kept
     /// at the close, against its source now, which the fill at submission
     /// would copy.

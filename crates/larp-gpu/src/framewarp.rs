@@ -170,6 +170,8 @@ pub(crate) enum WarpState {
     Stretched = 6,
     /// Mouse input is in use and its scale is not yet known.
     CalibratingMouse = 7,
+    /// Single-plane present (HUD baked into the scene buffer): warp skipped to keep HUD still.
+    NoUiPlane = 8,
 }
 
 impl WarpState {
@@ -182,6 +184,7 @@ impl WarpState {
             5 => Self::FieldRefused,
             6 => Self::Stretched,
             7 => Self::CalibratingMouse,
+            8 => Self::NoUiPlane,
             _ => Self::Ready,
         }
     }
@@ -209,14 +212,34 @@ pub(crate) fn note(state: WarpState) {
     }
 }
 
-/// A resize clears a refused field; the next frame states its own reason.
-pub(crate) fn clear_field_refused() {
+fn clear_state(state: WarpState) {
     let _ = STATE.compare_exchange(
-        WarpState::FieldRefused as u8,
+        state as u8,
         WarpState::Ready as u8,
         Ordering::Relaxed,
         Ordering::Relaxed,
     );
+}
+
+/// A resize clears a refused field; the next frame states its own reason.
+pub(crate) fn clear_field_refused() {
+    clear_state(WarpState::FieldRefused);
+}
+
+/// The presenter has already drained this frame's inputs. Frame generation
+/// may have consumed them and supplied its own reason for skipping a warp.
+pub(crate) fn direct_inputs<T>(has_ui_plane: bool, inputs: Option<T>) -> Option<T> {
+    if !has_ui_plane {
+        if inputs.is_some() {
+            note(WarpState::NoUiPlane);
+        }
+        return None;
+    }
+    // A menu can restore the UI plane before a new camera arrives.
+    if inputs.is_none() && STATE.load(Ordering::Relaxed) == WarpState::NoUiPlane as u8 {
+        clear_state(WarpState::NoUiPlane);
+    }
+    inputs
 }
 
 fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
@@ -363,7 +386,10 @@ pub(crate) enum WarpPath {
 }
 
 impl WarpPath {
-    pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+    pub(crate) fn for_generation(has_ui_plane: bool, field: bool, refused: bool) -> Option<Self> {
+        if !has_ui_plane {
+            return None;
+        }
         match (field, refused) {
             (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
@@ -376,11 +402,11 @@ impl WarpPath {
     }
 }
 
-pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
+pub(crate) fn generation_path(has_ui_plane: bool, refused: bool) -> Option<WarpPath> {
     if !with_fg_active() {
         return None;
     }
-    WarpPath::for_generation(fg_field(), refused)
+    WarpPath::for_generation(has_ui_plane, fg_field(), refused)
 }
 
 /// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
@@ -444,6 +470,7 @@ impl OverlayStats {
             WarpState::BlockedByFg => "Paused: FSR/XeSS frame generation (use DLSS or turn it off)".to_owned(),
             WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
             WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
+            WarpState::NoUiPlane => "Paused: no separate UI plane (HUD is part of the scene)".to_owned(),
             WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
             WarpState::Ready => "NVIDIA Reflex 2 ready (warps while the camera turns)".to_owned(),
             WarpState::Active if self.gpu_us > 0 => format!(
@@ -2407,9 +2434,11 @@ mod tests {
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
-        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
-        assert_eq!(WarpPath::for_generation(true, true), None);
+        assert_eq!(WarpPath::for_generation(true, false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, true, false), Some(WarpPath::RotationField));
+        assert_eq!(WarpPath::for_generation(true, true, true), None);
+        assert_eq!(WarpPath::for_generation(false, false, false), None);
+        assert_eq!(WarpPath::for_generation(false, true, false), None);
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
         assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
         assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
@@ -2511,7 +2540,7 @@ mod tests {
         };
         for state in [
             WarpState::MissingDll, WarpState::NgxFailed, WarpState::BlockedByFg, WarpState::FieldRefused,
-            WarpState::Stretched, WarpState::Ready, WarpState::Active,
+            WarpState::Stretched, WarpState::NoUiPlane, WarpState::Ready, WarpState::Active,
         ] {
             let text = stats(state).status();
             assert!(!text.contains("calibrating"), "{state:?}: {text}");
@@ -2521,6 +2550,7 @@ mod tests {
         assert!(stats(WarpState::MissingDll).status().contains("nvngx_latewarp.dll"));
         assert!(stats(WarpState::NgxFailed).status().contains("NGX feature 15 failed"));
         assert!(stats(WarpState::BlockedByFg).status().contains("FSR/XeSS"));
+        assert_eq!(stats(WarpState::NoUiPlane).status(), "Paused: no separate UI plane (HUD is part of the scene)");
         let env_off = OverlayStats { with_fg: false, ..stats(WarpState::BlockedByFg) };
         assert!(env_off.status().contains("LARP_FRAME_WARP_WITH_FG=0"));
         let ready_after_warp = OverlayStats { gpu_us: 120, age_ms: 9.5, warp_deg: 0.4, ..stats(WarpState::Ready) };
@@ -2529,14 +2559,45 @@ mod tests {
         assert!(warped.status().contains("120 us GPU"));
         // The F10 status row is 74 columns wide.
         let widest = OverlayStats { gpu_us: 50_000, age_ms: 100.0, warp_deg: 15.0, ..warped };
-        for s in (0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
+        for s in (0..9).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
             assert!(s.status().chars().count() <= 74, "{}", s.status());
         }
-        for v in 0..=8 {
+        for v in 0..=9 {
             let state = WarpState::from_u8(v);
-            assert_eq!(state as u8, if v == 8 { 0 } else { v });
+            assert_eq!(state as u8, if v == 9 { 0 } else { v });
             assert_eq!(state.working(), matches!(state, WarpState::Ready | WarpState::Active));
         }
+    }
+
+    #[test]
+    fn direct_warp_reports_only_a_missing_plane_that_blocked_inputs() {
+        // Keep the process-wide mode and telemetry private to this test.
+        const CHILD: &str = "LARP_TEST_WARP_UI";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "framewarp::tests::direct_warp_reports_only_a_missing_plane_that_blocked_inputs",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        set_mode(Mode::On);
+        let state = || WarpState::from_u8(STATE.load(Ordering::Relaxed));
+        note(WarpState::BlockedByFg);
+        for has_ui in [false, true] {
+            assert_eq!(direct_inputs(has_ui, None::<()>), None);
+            assert_eq!(state(), WarpState::BlockedByFg);
+        }
+        assert_eq!(direct_inputs(false, Some(())), None);
+        assert_eq!(state(), WarpState::NoUiPlane);
+        assert_eq!(direct_inputs(true, None::<()>), None);
+        assert_eq!(state(), WarpState::Ready);
+        assert_eq!(direct_inputs(true, Some(())), Some(()));
     }
 
     #[test]

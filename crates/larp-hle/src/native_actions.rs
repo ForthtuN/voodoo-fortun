@@ -460,7 +460,9 @@ impl WheelPulse {
                 return Some(dir);
             }
             self.active = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // A long frame sees the release itself: the next notch waits for
+            // a later frame, or the slot would see one press for both.
+            self.free_at = (until + WHEEL_GAP_MS).max(now_ms + 1);
         }
         if now_ms >= self.free_at
             && let Some(dir) = self.queue.pop_front()
@@ -2293,6 +2295,31 @@ mod tests {
         p.scroll(120);
         assert_eq!(p.poll(1400), Some(WheelDir::Up));
         assert_eq!(p.poll(1600), None);
+    }
+
+    #[test]
+    fn a_long_frame_keeps_two_wheel_notches_apart() {
+        let mut p = WheelPulse::default();
+        p.scroll(-240);
+        assert_eq!(p.poll(1000), Some(WheelDir::Down));
+        // One frame outlasts both the press and its gap.
+        assert_eq!(p.poll(1160), None);
+        assert_eq!(p.poll(1161), Some(WheelDir::Down));
+        assert_eq!(p.poll(1261), None);
+    }
+
+    #[test]
+    fn a_repeated_long_frame_poll_still_shows_release_before_the_next_notch() {
+        let mut p = WheelPulse::default();
+        p.scroll(-240);
+        assert_eq!(p.poll(1000), Some(WheelDir::Down));
+        // Two reads at the same late stamp both see the release.
+        assert_eq!(p.poll(1160), None);
+        assert_eq!(p.poll(1160), None);
+        // One millisecond on, exactly one queued notch appears.
+        assert_eq!(p.poll(1161), Some(WheelDir::Down));
+        assert_eq!(p.poll(1261), None);
+        assert_eq!(p.poll(1500), None);
     }
 
     #[test]

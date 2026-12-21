@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 선택한 vodka.exe는 {1}입니다. 형식을 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 같은 릴리스의 두 항목을 사용하세요.",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 이 사용자 지정 또는 개발용 vodka.exe에는 일치하는 빌드 ID가 없습니다. v0.8.1 이하를 기반으로 한 빌드는 그림자에 가로줄이 생깁니다. 조명이 이상하면 이 릴리스의 공식 vodka.exe를 복원하세요.",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 이전 셰이더의 8비트 타일은 이 vodka.exe의 9비트 타일과 호환되지 않습니다. 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 동일한 VODKA 전체 패키지에서 vodka.exe와 shader-replace/를 함께 복원하세요.",
   "Aircraft Tenkeyless": "항공기 텐키리스",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "항공기 조종 중 키보드 시점 키로 피치와 롤을 조작합니다. 기본값은 I/K와 J/L입니다.",
   "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
@@ -494,6 +497,9 @@ export default {
   "Use System → Logs → Open Logs Folder to check the last error before the game closed.": "시스템 → 로그 → 로그 폴더 열기를 열고 게임 종료 직전의 마지막 오류를 확인하세요.",
   "Review the PC checks in System.": "시스템에서 PC 점검 항목을 확인하세요.",
   "The compiler ran out of memory.": "컴파일러에 필요한 메모리가 부족했습니다.",
+  "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.": "RivaTuner Statistics Server(RTSS)가 DLSS 프레임 생성에 후킹하여 게임이 비정상 종료되었습니다.",
+  "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.": "RTSS를 종료하거나 vodka.exe의 ‘Application detection level’을 ‘None’으로 설정한 후 게임을 다시 시작하세요. 오버레이를 끄면 MSI Afterburner는 열어 두어도 됩니다.",
+  "If the game still crashes, try disabling Frame Generation.": "계속 비정상 종료되면 프레임 생성을 꺼 보세요.",
   "The crash occurred in a graphics driver or frame generation component.": "그래픽 드라이버 또는 프레임 생성 구성 요소에서 비정상 종료가 발생했습니다.",
   "The crash occurred in the AMD shader compiler.": "AMD 셰이더 컴파일러가 비정상 종료되었습니다.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "게임이 예기치 않게 종료되었습니다. 종료 코드만으로는 원인을 알 수 없습니다.",
@@ -1129,6 +1135,8 @@ export default {
   "Interact / D-Pad Right": "상호작용 / 십자키 오른쪽",
   "Interface size": "인터페이스 크기",
   "Invalid path": "잘못된 경로",
+  "Official website": "공식 웹사이트",
+  "Open the official VODKA website (vodka.build)": "VODKA 공식 웹사이트(vodka.build) 열기",
   "Join Fluxer": "Fluxer 참여",
   "Join the VODKA server on Fluxer": "Fluxer의 VODKA 커뮤니티 서버 참여",
   "Jump / Climb / Boat jump": "점프 / 오르기 / 보트 점프",

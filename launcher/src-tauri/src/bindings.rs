@@ -327,6 +327,12 @@ pub fn normalize_key(token: &str) -> Result<String> {
         return Ok(upper);
     }
     if let Some(hex) = upper.strip_prefix("0X") {
+        // `from_str_radix` takes a leading sign, so `0x+41` would read as 0x41.
+        // The runtime refuses it, so refuse it here too.
+        ensure!(
+            hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid hex virtual key code: {trimmed}"
+        );
         let code = u8::from_str_radix(hex, 16)
             .with_context(|| format!("Invalid hex virtual key code: {trimmed}"))?;
         ensure!(
@@ -466,6 +472,7 @@ fn stock_key_name(key: &str) -> String {
         "0x28" => "Down",
         _ => {
             if let Some(hex) = key.strip_prefix("0x")
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 && let Ok(vk @ b'A'..=b'Z') = u8::from_str_radix(hex, 16)
             {
                 return char::from(vk).to_string();
@@ -1311,6 +1318,12 @@ mod tests {
         assert_eq!(normalize_key("f8").unwrap(), "F8");
         assert_eq!(normalize_key("numpad4").unwrap(), "Num4");
         assert_eq!(normalize_key("0xa2").unwrap(), "0xA2");
+        assert_eq!(normalize_key("0x41").unwrap(), "0x41");
+        assert_eq!(normalize_key("0XfE").unwrap(), "0xFE");
+        // A sign is not a hex digit: `0x+41` must not turn into 0x41, as the runtime refuses it too.
+        assert!(normalize_key("0x+41").is_err());
+        assert!(normalize_key("0x+1").is_err());
+        assert!(normalize_key("0x").is_err());
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());
         assert!(normalize_key("NotAKey").is_err());

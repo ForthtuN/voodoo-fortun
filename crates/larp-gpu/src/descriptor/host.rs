@@ -885,12 +885,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -988,15 +982,22 @@ impl HostHeap {
         // view slot and only the title slots of a sampler heap, preserving
         // the linear fallbacks in count..size.
         let started = std::time::Instant::now();
-        let initialized = initialize_slots(
+        initialize_slots(
             sampler, count, size,
             // SAFETY: a live sampler heap, indices in count..size.
             |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
             |total| h.fill_null(kind, total),
-        );
-        if let Err(e) = initialized {
-            tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
-        }
+        )
+        .inspect_err(|e| tracing::warn!(error = %e, "host descriptor heap: its slots not made null"))
+        .ok()?;
+        // A failed null-fill allocation must be retried like a failed visible
+        // heap. Register only complete heaps, including the staging region.
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if let Some(shadow) = &h.shadow {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
@@ -6310,6 +6311,18 @@ mod tests {
                 assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
                 assert_eq!(desc.MaxAnisotropy, 1);
             }
+        }
+    }
+
+    #[test]
+    fn null_fill_failure_rejects_both_heap_types() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        for sampler in [true, false] {
+            let result = initialize_slots(sampler, 2, 4, |_, _| {}, |total| {
+                assert_eq!(total, if sampler { 2 } else { 4 });
+                Err(E_OUTOFMEMORY.into())
+            });
+            assert_eq!(result.unwrap_err().code(), E_OUTOFMEMORY);
         }
     }
 

@@ -106,6 +106,67 @@ impl Preparation {
 }
 
 impl Preparation {
+    /// True when the child exited without delivering a summary line on stdout
+    /// or stderr (for example when Proton drops the Windows CLI pipes).
+    pub(super) fn needs_log_fallback(&self) -> bool {
+        self.report.is_none() && !self.malformed
+    }
+
+    /// Reads mirrored `prepare-shaders` summary and warning lines from the tail
+    /// of `LARP_LOG_FILE`. When stdout/stderr already delivered a valid or
+    /// malformed summary, only `Shader preparation: ` failure/warning lines are
+    /// reconciled so a dropped stderr warning cannot produce a false success
+    /// without overriding the pipe summary.
+    pub(super) fn observe_log_file(&mut self, path: &Path, started_unix_secs: u64) {
+        const MAX_TAIL_BYTES: u64 = 256 * 1024;
+        if !path.is_absolute() {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
+        }
+        if let Ok(modified) = meta.modified()
+            && modified
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|age| age.as_secs() < started_unix_secs)
+        {
+            return;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let len = meta.len();
+        let seek_start = len.saturating_sub(MAX_TAIL_BYTES);
+        if seek_start > 0 && file.seek(SeekFrom::Start(seek_start)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(file);
+        if seek_start > 0 {
+            let mut discard = String::new();
+            let _ = reader.read_line(&mut discard);
+        }
+        let allow_summary = self.needs_log_fallback();
+        for line in reader.lines().map_while(Result::ok) {
+            let Some(message) = line
+                .split_once("larp::translate::prepare: ")
+                .or_else(|| line.split_once("vodka::translate::prepare: "))
+                .map(|(_, rest)| rest)
+            else {
+                continue;
+            };
+            if message.starts_with("prepared ") && !allow_summary {
+                continue;
+            }
+            self.combined(&Line {
+                source: "log",
+                text: message.to_owned(),
+            });
+        }
+    }
+
     /// The wrapper may merge stdout and stderr. Only parse exact preparation
     /// records from that combined stream, never crash evidence.
     pub(super) fn combined(&mut self, line: &Line) {
@@ -184,4 +245,46 @@ impl Preparation {
             format!("{done} shaders prepared. {pipelines} pipelines validated."),
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn log_file_fallback_reconciles_dropped_stderr_failure_without_overriding_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("last-run.log");
+    fs::write(
+        &log,
+        concat!(
+            "2026-12-20T00:57:54.100000Z  WARN vodka::translate::prepare: Shader preparation: 3 pipeline checks failed. These pipelines may need to compile during play.\n",
+            "2026-12-20T00:57:54.200000Z  INFO vodka::translate::prepare: prepared     99/99 shaders (99 cached, 0 newly translated, 99 pipelines, 0 skipped)\n",
+        ),
+    )
+    .unwrap();
+
+    // Case 1: stdout delivered a valid summary, stderr lost the pipeline failure warning.
+    let mut p = Preparation::default();
+    p.observe(&Line {
+        source: "stdout",
+        text: "prepared     2/2 shaders (2 cached, 0 newly translated, 2 pipelines, 0 skipped)"
+            .into(),
+    });
+    assert!(!p.needs_log_fallback());
+    p.observe_log_file(&log, 0);
+    let (failed, message) = p.outcome("full");
+    assert!(failed);
+    assert!(message.contains("3 pipeline checks failed"), "{message}");
+    assert_eq!(p.report, Some((2, 2, 2)));
+
+    // Case 2: stdout delivered a malformed summary; log must not override it.
+    let mut malformed = Preparation::default();
+    malformed.observe(&Line {
+        source: "stdout",
+        text: "prepared     bad".into(),
+    });
+    malformed.observe_log_file(&log, 0);
+    assert!(malformed.malformed);
+    assert_eq!(malformed.report, None);
+    let (failed, message) = malformed.outcome("full");
+    assert!(failed);
+    assert!(message.contains("3 pipeline checks failed"), "{message}");
 }

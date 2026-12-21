@@ -50,7 +50,7 @@ param(
     [string]$BuildId,
     [switch]$AllowDirty,
     [string]$PgoProfdata,
-    [string]$VerifiedRc1ShaderArchive,
+    [string]$VerifiedRc2ShaderArchive,
     [string]$Toolchain,
     [switch]$SkipManifestCheck,
     [switch]$Help
@@ -269,18 +269,18 @@ if (-not $AllowDirty) {
 # CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
 
-# The unchanged RC1 shaders can be packaged byte-for-byte from the official
+# The unchanged RC2 shaders can be packaged byte-for-byte from the official
 # Windows archive when the runner's installed DXC emits different binaries.
 # Keep the normal build and source-set checks above, plus the same pin below.
-if ($VerifiedRc1ShaderArchive) {
-    $referenceCommit = 'a9189406079d42f53ef37981b7666cd488f23504'
-    $referenceZipSha = '2FBCE2C0AA4C9348FC5FB81EEE0820B31E991A84F2AF7E042981616B9AC0CB90'
-    if ($version -cne '0.9.0-rc.1' -or
-        (Get-FileHash -LiteralPath $VerifiedRc1ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
-        throw 'Expected the original checksum-verified VODKA 0.9.0 RC1 portable archive.'
+if ($VerifiedRc2ShaderArchive) {
+    $referenceCommit = '1066fa2b18151d5fef750e64839d47a477320fbc'
+    $referenceZipSha = '0B8826AB41F5BBE0300DFE9142A1CE267826075CFFBD5DD09193D086C6217306'
+    if ($version -cne '0.9.0-rc.2' -or
+        (Get-FileHash -LiteralPath $VerifiedRc2ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
+        throw 'Expected the original checksum-verified VODKA 0.9.0 RC2 portable archive.'
     }
     git -C $repo diff --quiet $referenceCommit HEAD -- shaders apps/larp/build.rs apps/larp/build_support crates/larp-shader crates/larp-gpu/src/retired_shaders.rs
-    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official RC1.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official RC2.' }
 
 }
 
@@ -499,11 +499,11 @@ foreach ($source in $sources) {
     }
 }
 
-if ($VerifiedRc1ShaderArchive) {
-    $referenceOutput = Join-Path (Join-Path $repo 'target') ('official-rc1-shaders-' + [guid]::NewGuid().ToString('N'))
+if ($VerifiedRc2ShaderArchive) {
+    $referenceOutput = Join-Path (Join-Path $repo 'target') ('official-rc2-shaders-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($referenceOutput)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifiedRc1ShaderArchive).Path)
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifiedRc2ShaderArchive).Path)
     try {
         $entries = @($archive.Entries | Where-Object { $_.Name -and $_.FullName.StartsWith('shader-replace/', [StringComparison]::Ordinal) })
         if ($entries.Count -ne $shaderFiles.Count) { throw 'Official and compiled shader file counts differ.' }
@@ -520,7 +520,7 @@ if ($VerifiedRc1ShaderArchive) {
             $shaderFiles[$name] = Get-Item -LiteralPath $output
         }
     } finally { $archive.Dispose() }
-    Write-Host "Using $($shaderFiles.Count) unchanged, checksum-verified official RC1 shader files."
+    Write-Host "Using $($shaderFiles.Count) unchanged, checksum-verified official RC2 shader files."
 }
 
 # Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the packaged

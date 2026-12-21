@@ -704,6 +704,7 @@ fn coalesce_runs<T>(
     queue: usize,
     completed: impl FnOnce(usize) -> u64,
     mut met: impl FnMut(&crate::list::ValueWait) -> bool,
+    blocked: impl Fn(&[T], &[T]) -> bool,
 ) {
     const MAX_LISTS: usize = 32;
     if !matches!(held.front(), Some(Held::Run(..) | Held::Value(_))) {
@@ -722,6 +723,7 @@ fn coalesce_runs<T>(
             || order.len() + indices.len() > MAX_LISTS
             || lists.len() + next.len() > MAX_LISTS
             || !held.iter().take(waits).all(|item| matches!(item, Held::Value(wait) if met(wait)))
+            || blocked(lists, next)
         {
             break;
         }
@@ -831,6 +833,10 @@ fn drain_held(all: bool) {
                                     to,
                                     |other| host.completed_fence(other),
                                     crate::list::ValueWait::met,
+                                    |earlier, next| crate::host::coalesce_blocked(
+                                        earlier.iter().map(crate::list::Detached::host),
+                                        next.iter().map(crate::list::Detached::host),
+                                    ),
                                 );
                             }
                             #[cfg(feature = "diagnostics")]
@@ -1647,7 +1653,7 @@ mod tests {
                     coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |wait| {
                         checks += 1;
                         wait.met()
-                    });
+                    }, |_, _| false);
                     events.push(("run", order.iter().map(|&i| lists[i]).collect::<Vec<u64>>()));
                 }
                 Held::Wait(f, v) => {
@@ -1683,7 +1689,7 @@ mod tests {
             run(7),
         ]);
         let (mut lists, mut order) = (vec![5], vec![0]);
-        coalesce_runs(&mut blocked, &mut lists, &mut order, [0; 2], 0, |_| 0, |_| false);
+        coalesce_runs(&mut blocked, &mut lists, &mut order, [0; 2], 0, |_| 0, |_| false, |_, _| false);
         assert_eq!((lists, order), (vec![5], vec![0]));
         assert!(matches!(blocked.make_contiguous(), [
             Held::Value(_), Held::Run(a, _, _), Held::Signal(_, 11), Held::Run(b, _, _)
@@ -1692,6 +1698,43 @@ mod tests {
         // SAFETY: the original reference is live; IUnknown slot 2 is Release.
         let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
         assert_eq!(release(fence), 0);
+    }
+
+    #[test]
+    fn coalesce_keeps_wait_and_run_when_an_earlier_write_overlaps() {
+        for overlap in [true, false] {
+            let (mut lists, mut order) = (vec![1], vec![0]);
+            let mut held = VecDeque::from([
+                Held::Run(vec![2], vec![0], [0; 2]),
+                Held::Value(crate::list::ValueWait::always_met()),
+                Held::Run(vec![3, 4], vec![1, 0], [0; 2]),
+            ]);
+            let mut checks = 0;
+            coalesce_runs(
+                &mut held, &mut lists, &mut order, [0; 2], 0, |_| 0,
+                |wait| {
+                    checks += 1;
+                    wait.met()
+                },
+                |earlier, next| {
+                    if next == [2] {
+                        return false;
+                    }
+                    assert_eq!(earlier, [1, 2]);
+                    assert_eq!(next, [3, 4]);
+                    overlap
+                },
+            );
+            assert_eq!(checks, 1);
+            if overlap {
+                assert_eq!((lists, order), (vec![1, 2], vec![0, 1]));
+                assert!(matches!(held.make_contiguous(), [Held::Value(_), Held::Run(a, o, _)]
+                    if a == &[3, 4] && o == &[1, 0]));
+            } else {
+                assert_eq!((lists, order), (vec![1, 2, 3, 4], vec![0, 1, 3, 2]));
+                assert!(held.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1708,7 +1751,7 @@ mod tests {
                 coalesce_runs(&mut held, &mut lists, &mut order, after, queue, |q| {
                     assert_eq!(q, other);
                     done
-                }, |_| unreachable!());
+                }, |_| unreachable!(), |_, _| false);
                 assert_eq!(held.is_empty(), merge);
                 assert_eq!(lists.len(), 1 + usize::from(merge));
             }
@@ -1716,13 +1759,13 @@ mod tests {
         let mut held = (0..65).map(|i| Held::Run(vec![i], vec![0], [0; 2])).collect::<VecDeque<_>>();
         for expected in [0..32, 32..64, 64..65] {
             let Some(Held::Run(mut lists, mut order, after)) = held.pop_front() else { panic!() };
-            coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |_| unreachable!());
+            coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |_| unreachable!(), |_, _| false);
             assert_eq!(lists, expected.collect::<Vec<_>>());
             assert_eq!(order, (0..lists.len()).collect::<Vec<_>>());
         }
         assert!(held.is_empty());
         let mut repeats = VecDeque::from([Held::Run(vec![1], vec![0; 32], [0; 2])]);
-        coalesce_runs(&mut repeats, &mut vec![0], &mut vec![0], [0; 2], 0, |_| 0, |_| unreachable!());
+        coalesce_runs(&mut repeats, &mut vec![0], &mut vec![0], [0; 2], 0, |_| 0, |_| unreachable!(), |_, _| false);
         assert_eq!(repeats.len(), 1);
     }
 

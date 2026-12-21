@@ -102,6 +102,29 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
 }
 
 #[test]
+fn overlay_warning_follows_rtss_not_msi_afterburner() {
+    let procs = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+    // Afterburner kept for overclocking shows no overlay without RTSS (#3765).
+    assert!(check_overlays(&procs(&["msiafterburner.exe"])).is_none());
+    for names in [
+        &["rtss.exe"][..],
+        &["msiafterburner.exe", "rtss.exe"],
+        &["rtss.exe", "msiafterburner.exe"],
+    ] {
+        let check = check_overlays(&procs(names)).unwrap();
+        assert_eq!(
+            (check.id, check.status, check.detail.as_str()),
+            (
+                "overlays",
+                Status::Warn,
+                "RivaTuner Statistics Server running: its overlay can crash Frame Generation or cost frames. Close it if you have problems."
+            ),
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
 fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

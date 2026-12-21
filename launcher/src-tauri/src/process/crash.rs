@@ -59,6 +59,7 @@ struct Evidence<'a> {
     panic: bool,
     archive: bool,
     watchdog: bool,
+    rtss_dlss_fg: bool,
 }
 
 struct Rule(
@@ -79,6 +80,15 @@ const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
 const ACCESS: u32 = 0xc000_0005;
+const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
+const RTSS_STEPS: &[&str] = &[
+    "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
+    "If the game still crashes, try disabling Frame Generation.",
+];
+
+pub(super) fn rtss_message() -> String {
+    format!("{RTSS_CAUSE}\n{}", RTSS_STEPS.join("\n"))
+}
 
 // Specific evidence precedes code-only fallbacks. One row per rule, first match wins.
 #[rustfmt::skip]
@@ -96,6 +106,7 @@ const RULES: &[Rule] = &[
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
+    Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
@@ -110,6 +121,7 @@ pub(super) fn classify(
     code: Option<i32>,
     diagnostics: &Diagnostics,
     tail: &str,
+    stack: &super::FaultStack,
     startup: Option<StartupError>,
     vendor: Option<u32>,
 ) -> Crash {
@@ -135,6 +147,9 @@ pub(super) fn classify(
     let module = site.map(|(name, _)| name);
     let evidence = Evidence {
         code: fault,
+        rtss_dlss_fg: fault == ACCESS
+            && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
+            && stack.rtss_dlss_fg(),
         module,
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
         import,
@@ -174,6 +189,12 @@ pub(super) fn classify(
     }
 }
 
+/// The card for an exit code alone, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn for_exit(code: u32) -> Crash {
+    classify(Some(code as i32), &Diagnostics::default(), "", &Default::default(), None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +218,7 @@ mod tests {
             code,
             &d,
             &tail,
+            &d.stack,
             d.startup_error(Kind::Play, code, &tail),
             vendor,
         )
@@ -215,6 +237,7 @@ mod tests {
             Some(ACCESS as i32),
             &Diagnostics::default(),
             &file,
+            &Default::default(),
             None,
             None,
         );
@@ -272,9 +295,9 @@ mod tests {
             None,
         );
         let mut history = crate::diagnostics::History::default();
-        history.record(&[], Some(&crash));
-        history.record(&[], None);
-        let value = serde_json::to_value(history.last_crash()).unwrap();
+        history.record(0, &[], Some(&crash));
+        history.record(0, &[], None);
+        let value = serde_json::to_value(history.last_crash().map(|(_, c)| c)).unwrap();
         assert_eq!(value["exitCode"], ACCESS);
         assert_eq!(value["faultingModule"], "other.dll");
         assert_eq!(value["confidence"], "unknown");
@@ -325,7 +348,7 @@ mod tests {
              title said: frame 1234\nunix time 20, process 142\nlarp: host GPU failure: unrelated\n"
         );
         let tail = super::super::latest_crash_record(&record, 42, 17).unwrap();
-        let from_file = classify(Some(FAST_FAIL as i32), &Diagnostics::default(), tail, None, None);
+        let from_file = classify(Some(FAST_FAIL as i32), &Diagnostics::default(), tail, &Default::default(), None, None);
         assert_eq!((from_file.id, from_file.exception_code), ("frame-gen", Some(ACCESS)));
         assert_eq!(from_file.faulting_module.as_deref(), Some("nvwgf2umx.dll"));
 
@@ -414,7 +437,7 @@ mod tests {
         let tail = super::super::latest_crash_record(&later, 42, 17).unwrap();
         let mut diagnostics = Diagnostics::default();
         diagnostics.panic = Some("panicked at stopped".into());
-        let crash = classify(Some(FAST_FAIL as i32), &diagnostics, tail, None, None);
+        let crash = classify(Some(FAST_FAIL as i32), &diagnostics, tail, &Default::default(), None, None);
         assert_eq!((crash.id, crash.exception_code, crash.faulting_module), ("panic", None, None));
         // On stderr a later fault replaces an earlier one of the same child.
         let crash = card(FAST_FAIL, &[DRIVER_AV, "larp: unhandled exception 0xc0000409 at vodka.exe+0x10"], None);
@@ -455,7 +478,7 @@ mod tests {
             card(101, &["thread panicked at src/lib.rs"], None).id,
             "panic"
         );
-        let unknown = classify(None, &Diagnostics::default(), "", None, None);
+        let unknown = classify(None, &Diagnostics::default(), "", &Default::default(), None, None);
         assert_eq!(unknown.exit_code, None);
         assert_eq!(unknown.confidence, Unknown);
         assert!(RULES.iter().all(|r| !r.4.is_empty()));

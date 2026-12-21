@@ -120,7 +120,8 @@ fn frame_pacing_is_recorded_only_when_it_is_set() {
 }
 
 fn weather(track: Option<&str>, fix: Option<&str>) -> Result<&'static str> {
-    match (track.map(str::trim), fix.map(str::trim)) {
+    let fix = fix.map(|value| value.trim().to_ascii_lowercase());
+    match (track.map(str::trim), fix.as_deref()) {
         (None, None) => Ok("track"),
         (None, Some("0" | "false" | "off")) => Ok("off"),
         (None, Some("1" | "true" | "on")) => Ok("on"),

@@ -478,6 +478,17 @@ impl Types {
         ))
     }
 
+    fn has_missing_rain(&self, blend: Blend, cache: &mut MappedCache) -> bool {
+        let mut wet_preset_rain = |index: i32| {
+            let index = usize::try_from(index).ok()?;
+            rainy_base(self.kind(index, cache)?)?;
+            preset_rain_with(self.preset(index)?, cache)
+        };
+        let t = sanitize_interp(blend.interp);
+        ((blend.next < 0 || t < 1.0) && wet_preset_rain(blend.prev) == Some(0.0))
+            || (blend.next >= 0 && t > 0.0 && wet_preset_rain(blend.next) == Some(0.0))
+    }
+
     fn plan(
         &self,
         blend: Blend,
@@ -565,6 +576,7 @@ struct State {
     fx: Option<(u32, u32)>,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
     logged_active: Option<(i32, i32, u8)>,
+    logged_disabled_wet: bool,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
     mapped_cache: MappedCache,
@@ -724,6 +736,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     patches: [None; 2],
     fx: None,
     logged_active: None,
+    logged_disabled_wet: false,
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
 });
@@ -833,7 +846,9 @@ pub(crate) unsafe fn tick() {
 
 // Same safety requirements as tick, with a validated site and exclusive state.
 unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
-    if !enabled && state.fx.is_none() && state.patches == [None; 2] {
+    let check_disabled_rain =
+        !enabled && !state.logged_disabled_wet && tracing::enabled!(tracing::Level::INFO);
+    if !enabled && !check_disabled_rain && state.fx.is_none() && state.patches == [None; 2] {
         return;
     }
     // SAFETY: on the weather thread after its update. All globals were checked
@@ -855,6 +870,15 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
         let blend = (enabled && !mission).then(|| site.active_blend());
         let fx = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE) as *mut u32);
         state.update(types, blend, fx);
+        // Inspect only contributing records, after restoring any live F10 patches.
+        if check_disabled_rain
+            && !mission
+            && let Some(types) = types
+            && types.has_missing_rain(site.active_blend(), &mut state.mapped_cache)
+        {
+            state.logged_disabled_wet = true;
+            tracing::info!("rain fix: disabled, active wet weather has a dry preset");
+        }
         let active_key = state.fx.map(|(_, mine)| {
             let b = blend.unwrap_or(Blend {
                 prev: -1,
@@ -946,7 +970,7 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
         }
     }
     let default_on =
-        std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        larp_hle::settings::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
     let _ = SITE.set(Site {
         base,
         globals: w.globals,
@@ -962,6 +986,19 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rain_fix_defaults_on_unless_explicitly_disabled() {
+        use larp_hle::settings::rain_fix_default;
+
+        assert!(rain_fix_default(None));
+        for value in ["", "1", "on", "true", " On ", "unknown"] {
+            assert!(rain_fix_default(Some(value)), "{value:?}");
+        }
+        for value in ["0", "off", "false", " 0 ", " OFF ", " FaLsE "] {
+            assert!(!rain_fix_default(Some(value)), "{value:?}");
+        }
+    }
 
     #[test]
     fn interp_and_missing_next_type_preserve_rain() {
@@ -1574,17 +1611,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
-    #[test]
-    fn weather_ticks_probe_only_on_warmup_and_root_changes() {
-        let world = World::new();
-        let replacement = World::new();
-        let table = world.init().table;
-        let other_table = replacement.init().table;
-        let managers = [const { [const { AtomicU32::new(0) }; 2] }; 2];
-        let mgr = managers[0].as_ptr() as usize;
-        let other_mgr = managers[1].as_ptr() as usize;
-        let mut state = State::default();
-
+    fn weather_site() -> (Vec<u64>, Site) {
         // Back just the span between the first and last fixed RVAs. Keep the
         // installed SITE and process-wide settings untouched during tests.
         let mut image = vec![0u64; (INTERP - RAIN_FX_OVERRIDE) / 8 + 1];
@@ -1599,13 +1626,94 @@ mod tests {
             },
             default_on: true,
         };
-        // SAFETY: aligned, disjoint fields in image. Both tables and managers
-        // remain live on this thread through the last tick.
+        // SAFETY: aligned, disjoint fields in image.
         let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };
         field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
         field(site.globals.force_type_idx).store(u32::MAX, Ordering::Relaxed);
         field(site.globals.override_type_idx).store(u32::MAX, Ordering::Relaxed);
         field(RAIN_FX_OVERRIDE).store((-1.0f32).to_bits(), Ordering::Relaxed);
+        (image, site)
+    }
+
+    #[test]
+    fn disabled_wet_weather_logs_once_only_for_missing_free_roam_rain() {
+        use std::sync::Arc;
+        use tracing::{Event, Level, Metadata, Subscriber, span};
+
+        struct CountInfo(Arc<AtomicUsize>);
+        impl Subscriber for CountInfo {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() == Level::INFO
+            }
+            fn event(&self, event: &Event<'_>) {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "message"
+                            && format!("{value:?}").contains("rain fix: disabled")
+                        {
+                            self.0.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                );
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let _guard = tracing::subscriber::set_default(CountInfo(count.clone()));
+        let (_image, site) = weather_site();
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let manager = [AtomicU32::new(0), AtomicU32::new(0)];
+        // SAFETY: the image, weather table and manager stay live for all ticks.
+        let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };
+        unsafe {
+            ((site.base + WEATHER_TYPES_PTR) as *mut usize).write(types.table);
+            ((site.base + site.globals.atmos_preset_mgr_ptr) as *mut usize)
+                .write(manager.as_ptr() as usize);
+        }
+        let tick = |state: &mut State, enabled| unsafe { tick_at(&site, state, enabled) };
+        field(NEXT_TYPE_IDX).store(17, Ordering::Relaxed);
+        tick(&mut state, false); // The wet record has zero weight.
+        field(INTERP).store(0.5f32.to_bits(), Ordering::Relaxed);
+        for owner in [field(site.globals.on_mission_flag), &manager[1]] {
+            owner.store(1, Ordering::Relaxed);
+            tick(&mut state, false);
+            owner.store(0, Ordering::Relaxed);
+        }
+        world.dry[PRESET_RAIN / 4].store(0.5f32.to_bits(), Ordering::Relaxed);
+        tick(&mut state, false);
+        world.dry[PRESET_RAIN / 4].store(0, Ordering::Relaxed);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        tick(&mut state, false);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        tick(&mut state, false);
+        tick(&mut state, true);
+        tick(&mut state, false);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(types.preset(17), Some(world.dry.as_ptr() as usize));
+    }
+
+    #[test]
+    fn weather_ticks_probe_only_on_warmup_and_root_changes() {
+        let world = World::new();
+        let replacement = World::new();
+        let table = world.init().table;
+        let other_table = replacement.init().table;
+        let managers = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+        let mgr = managers[0].as_ptr() as usize;
+        let other_mgr = managers[1].as_ptr() as usize;
+        let mut state = State::default();
+        let (_image, site) = weather_site();
+        // SAFETY: aligned, disjoint fields in the live test image.
+        let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };
         let mut run = |table: usize, manager: usize, prev: u32, next: u32, interp: f32, expected: f32| {
             field(PREV_TYPE_IDX).store(prev, Ordering::Relaxed);
             field(NEXT_TYPE_IDX).store(next, Ordering::Relaxed);

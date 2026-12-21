@@ -24,11 +24,20 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-const VERSION: &str = "0.7.3";
-const PACKAGE: &str = "virage-v0.7.3-win-x64";
-const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.3/virage-v0.7.3-win-x64.zip";
-const SHA256: &str = "157326c0b9a89ea5d6f0e2a7c1322a75779559e3c521ba218e2f1e714ef6be3d";
+const VERSION: &str = "0.7.3.post1";
+const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
+// Built from audited VIrage v0.7.3 source (commit 051e97ea + shutdown/warmup fixes)
+// and hosted directly on VODKA's own GitHub / git.gtahub.st releases.
+const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
+
+fn download_urls(version: &str) -> [String; 3] {
+    let asset = format!("{PACKAGE}.zip");
+    [
+        format!("https://github.com/skuza-oss/vodka/releases/download/v{version}/{asset}"),
+        format!("https://git.gtahub.st/skuza/vodka/releases/download/v{version}/{asset}"),
+        format!("https://github.com/skuza-oss/vodka/releases/latest/download/{asset}"),
+    ]
+}
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
@@ -339,8 +348,23 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
             crate::updater::CURRENT_VERSION
         ))
         .build()?;
-    let Some(archive) = download(client.get(URL), cancel, &tools)? else {
-        return Ok(None);
+    let mut last_error = None;
+    let mut archive = None;
+    for url in download_urls(crate::updater::CURRENT_VERSION) {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match download(client.get(&url), cancel, &tools) {
+            Ok(Some(file)) => {
+                archive = Some(file);
+                break;
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let Some(archive) = archive else {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Downloading VIrage failed")));
     };
     zip::ZipArchive::new(archive)?.extract(staging.path())?;
     let unpacked = staging.path().join(PACKAGE);

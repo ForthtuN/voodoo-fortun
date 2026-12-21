@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace использует 9-битные тайлы (сборка {0}). Выбранный vodka.exe — {1}. Смешение форматов вызывает горизонтальные полосы в тенях и ошибки освещения. Используйте файлы из одного выпуска.",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace использует 9-битные тайлы (сборка {0}). У неофициального vodka.exe нет соответствующей метки сборки. Сборки на основе v0.8.1 и более старых версий вызывают горизонтальные полосы в тенях. При проблемах с освещением восстановите официальный vodka.exe из этого выпуска.",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "8-битные тайлы шейдеров до v0.9.0 несовместимы с 9-битными тайлами этого vodka.exe. Это вызывает горизонтальные полосы в тенях и ошибки освещения. Восстановите vodka.exe и shader-replace/ из одного полного пакета VODKA.",
   "Aircraft Tenkeyless": "Управление полётом без цифрового блока",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "При пилотировании клавиши обзора управляют тангажом и креном (по умолчанию I/K и J/L).",
   "Aircraft Bumper Yaw": "Рыскание бамперами",
@@ -489,6 +492,9 @@ export default {
   "Use System → Logs → Open Logs Folder to check the last error before the game closed.": "Откройте «Система → Журналы → Открыть папку журналов» и проверьте последнюю ошибку перед закрытием игры.",
   "Review the PC checks in System.": "Просмотрите результаты проверок ПК в разделе «Система».",
   "The compiler ran out of memory.": "Компилятору не хватило памяти.",
+  "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.": "RivaTuner Statistics Server (RTSS) вмешался в работу генерации кадров DLSS и вызвал сбой игры.",
+  "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.": "Закройте RTSS или выберите «None» в поле «Application detection level» для vodka.exe, затем перезапустите игру. MSI Afterburner можно оставить открытым без оверлея.",
+  "If the game still crashes, try disabling Frame Generation.": "Если игра по-прежнему вылетает, попробуйте отключить генерацию кадров.",
   "The crash occurred in a graphics driver or frame generation component.": "Сбой в видеодрайвере или компоненте генерации кадров.",
   "The crash occurred in the AMD shader compiler.": "Сбой компилятора шейдеров AMD.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "Игра неожиданно закрылась. По одному коду выхода причину не определить.",
@@ -1143,6 +1149,8 @@ export default {
   "Interact / D-Pad Right": "Взаимодействие / крестовина вправо",
   "Interface size": "Масштаб интерфейса",
   "Invalid path": "Неверный путь",
+  "Official website": "Официальный сайт",
+  "Open the official VODKA website (vodka.build)": "Открыть официальный сайт VODKA (vodka.build)",
   "Join Fluxer": "VODKA в Fluxer",
   "Join the VODKA server on Fluxer": "Присоединиться к серверу VODKA в Fluxer",
   "Jump / Climb / Boat jump": "Прыжок / Подъём / Прыжок на лодке",

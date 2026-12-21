@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace utilise des tuiles sur 9 bits (build {0}). Le fichier vodka.exe sélectionné est {1}. Mélanger les formats crée des bandes horizontales dans les ombres et fausse l’éclairage. Utilisez les deux fichiers de la même version.",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace utilise des tuiles sur 9 bits (build {0}). Ce fichier vodka.exe personnalisé n’a pas d’identifiant correspondant. Les versions basées sur v0.8.1 ou antérieures créent des bandes horizontales dans les ombres. En cas de défaut d’éclairage, restaurez le fichier vodka.exe officiel de cette version.",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "Les tuiles sur 8 bits des shaders antérieurs à v0.9.0 sont incompatibles avec les tuiles sur 9 bits de ce fichier vodka.exe. Cela crée des bandes horizontales dans les ombres et fausse l’éclairage. Restaurez vodka.exe et shader-replace/ depuis la même archive VODKA complète.",
   "Aircraft Tenkeyless": "Pilotage sans pavé numérique",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "En pilotant, utilisez les touches de caméra pour le tangage et le roulis (I/K et J/L par défaut).",
   "Aircraft Bumper Yaw": "Lacet avec les gâchettes supérieures",
@@ -491,6 +494,9 @@ export default {
   "Use System → Logs → Open Logs Folder to check the last error before the game closed.": "Ouvrez « Système → Journaux → Ouvrir le dossier des journaux » et vérifiez la dernière erreur avant la fermeture du jeu.",
   "Review the PC checks in System.": "Consultez les contrôles du PC dans Système.",
   "The compiler ran out of memory.": "Le compilateur a manqué de mémoire.",
+  "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.": "RivaTuner Statistics Server (RTSS) a interféré avec la génération d’images DLSS et provoqué le plantage.",
+  "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.": "Fermez RTSS ou réglez « Application detection level » sur « None » pour vodka.exe, puis relancez le jeu. MSI Afterburner peut rester ouvert sans son affichage en superposition.",
+  "If the game still crashes, try disabling Frame Generation.": "Si le jeu plante encore, essayez de désactiver la génération d’images.",
   "The crash occurred in a graphics driver or frame generation component.": "Le plantage s’est produit dans un pilote graphique ou un composant de génération d’images.",
   "The crash occurred in the AMD shader compiler.": "Le compilateur de shaders AMD a planté.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "Le jeu s’est fermé de façon inattendue. Le code de sortie seul n’en indique pas la cause.",
@@ -1163,6 +1169,8 @@ export default {
   "Interact / D-Pad Right": "Interagir / Croix directionnelle droite",
   "Interface size": "Taille de l’interface",
   "Invalid path": "Chemin invalide",
+  "Official website": "Site officiel",
+  "Open the official VODKA website (vodka.build)": "Ouvrir le site officiel de VODKA (vodka.build)",
   "Join Fluxer": "Rejoindre Fluxer",
   "Join the VODKA server on Fluxer": "Rejoindre le serveur VODKA sur Fluxer",
   "Jump / Climb / Boat jump": "Sauter / Escalader / Saut de bateau",

@@ -392,9 +392,22 @@ test('INT8 install is offered once when DLSS uses it for both upscaling and fram
   assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
 })
 
+test('the Frame Warp install offer follows the active generator and upscaler', () => {
+  const app = fixture()
+  app.hardware.vendorId = 0x10de
+  app.packages = [{ id: 'dlss-latewarp', status: 'Missing' }]
+  Object.assign(app.values, { frame_warp: 'on', upscaler: 'dlss', frame_generation: '2x', frame_generator: 'fsr' })
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  app.values.frame_generator = 'dlss'
+  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-latewarp"/)
+  app.values.upscaler = 'off'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+})
+
 test('experimental reset keeps curated Pro controls and targeted runtime installs track the GPU', () => {
   for (const arch of ['blackwell', 'ada']) {
     const app = fixture(arch)
+    app.hardware.vendorId = 0x10de
     app.applyConsoleProfile('ps5-pro')
     app.values.lod_scale = '2'
     assert.equal(app.experimentalOverrides().length, 1)

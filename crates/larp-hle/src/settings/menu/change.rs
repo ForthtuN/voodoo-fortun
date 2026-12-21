@@ -17,7 +17,7 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
             Some(s.menu.frame_gen.auto.unwrap_or(larp_gpu::dlssfg::Backend::Dlss).setting())
         }
         Target::RainFix => {
-            let on = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            let on = crate::settings::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
             Some(if on { 1.0 } else { 0.0 })
         }
         _ => crate::settings::layer_default(def)
@@ -203,6 +203,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             ours(def, to.map(|i| def.choices[i].value));
+            if def.target == Target::Upscaler && s.live && crate::settings::queue_taa_for_switch(&mut s.opts) {
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
             if w == When::Now {
                 "at once, by the layer"
             } else {
@@ -220,6 +223,6 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }

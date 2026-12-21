@@ -233,3 +233,64 @@ fn bounded_reader_drains_oversized_records_under_backpressure() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn log_file_fallback_recovers_summary_and_warnings_when_pipes_are_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("last-run.log");
+    fs::write(
+        &log,
+        concat!(
+            "2026-12-20T00:52:33.858888Z  INFO vodka: vodka build version=\"0.8.1\"\n",
+            "2026-12-20T00:57:53.243364Z  INFO larp_gpu::shader_replace: shader replaced hash=\"a25ed0e3d4d521ba\"\n",
+            "2026-12-20T00:57:54.100000Z  WARN vodka::translate::prepare: Shader preparation: 2 mesh pipeline checks unsupported on this device.\n",
+            "2026-12-20T00:57:54.200000Z  INFO vodka::translate::prepare: prepared     25904/25904 shaders (25777 cached, 127 newly translated, 1800 pipelines, 0 skipped)\n",
+        ),
+    )
+    .unwrap();
+    let mut p = Preparation::default();
+    assert!(p.needs_log_fallback());
+    p.observe_log_file(&log, 0);
+    assert!(!p.needs_log_fallback());
+    let (failed, message) = p.outcome("full");
+    assert!(!failed);
+    assert!(message.contains("1800 pipelines validated"), "{message}");
+    assert!(message.contains("2 mesh pipeline checks"), "{message}");
+}
+
+#[test]
+fn log_file_fallback_reads_tail_and_rejects_stale_or_non_regular_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing.log");
+    let mut p = Preparation::default();
+    p.observe_log_file(&missing, 0);
+    assert!(p.needs_log_fallback());
+
+    p.observe_log_file(Path::new("relative/last-run.log"), 0);
+    assert!(p.needs_log_fallback());
+
+    let log = temp.path().join("last-run.log");
+    fs::write(
+        &log,
+        "2026-12-20T00:52:33.858888Z  INFO larp_gpu::other: prepared     1/1 shaders (1 cached, 0 newly translated, 1 pipelines, 0 skipped)\n",
+    )
+    .unwrap();
+    p.observe_log_file(&log, 0);
+    assert!(p.needs_log_fallback());
+    assert!(p.outcome("full").0);
+
+    // Reject stale log whose mtime predates the run start.
+    let mut body =
+        "2026-12-20T00:57:53.243364Z  INFO larp_gpu::shader_replace: padding\n".repeat(5000);
+    body.push_str(
+        "2026-12-20T00:57:54.200000Z  INFO vodka::translate::prepare: prepared     2/2 shaders (2 cached, 0 newly translated, 2 pipelines, 0 skipped)\n",
+    );
+    fs::write(&log, body).unwrap();
+    p.observe_log_file(&log, u64::MAX);
+    assert!(p.needs_log_fallback());
+
+    // Recover summary from the tail of a log larger than the tail window.
+    p.observe_log_file(&log, 0);
+    assert!(!p.needs_log_fallback());
+    assert!(!p.outcome("full").0);
+}

@@ -163,7 +163,11 @@ fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) 
 
 /// Runtimes whose release is known, to name them when they are selected
 /// with a newer launcher. v0.6.0 rejects the four newer declaration types.
-const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[("88d765f72692-20261211220843", "v0.6.0")];
+const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[
+    ("88d765f72692-20261211220843", "v0.6.0"),
+    ("7fc1ea06e380-20261219040349", "v0.8.0"),
+    ("da4549a76632-20261219050901", "v0.8.1"),
+];
 
 /// Whether the selected runtime comes from the same build as this launcher,
 /// which embeds the declarations it may restore.
@@ -326,16 +330,82 @@ pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
     }
 }
 
+// The launcher knows the release pack exactly. A different stamp is a
+// confirmed mismatch, while a custom build may already support wide tiles.
+fn shader_pack_issue(
+    fingerprint: Result<String>,
+    launcher_build: &str,
+    runtime: impl FnOnce() -> Option<SelectedRuntime>,
+) -> Option<Check> {
+    let issue = match fingerprint {
+        Ok(hash) if hash == SHADER_PACK_SHA256 => {
+            if launcher_build == "dev" {
+                return None;
+            }
+            let runtime = runtime()?;
+            let pack = format!("shader-replace matches launcher build {launcher_build} (9-bit wide-tile format).");
+            let (status, detail) = match runtime {
+                SelectedRuntime::Paired => return None,
+                SelectedRuntime::Unpaired(Some(_)) => (Status::Bad, format!(
+                    "{pack} The selected vodka.exe is {}. Mixing tile formats across releases causes horizontal \
+                     shadow striping and broken lighting. Select vodka.exe and shader-replace from the same release.",
+                    runtime.describe()
+                )),
+                SelectedRuntime::Unpaired(None) => (Status::Warn, format!(
+                    "{pack} The selected vodka.exe has no matching release stamp (custom/dev build). \
+                     A core based on v0.8.1 or older causes horizontal shadow striping with this pack. \
+                     If shadows or lighting look wrong, restore the official vodka.exe from this release."
+                )),
+            };
+            return Some(Check::new("shaders", "Shader replacements", status, detail));
+        }
+        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
+        Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
+    };
+    Some(Check::new("shaders", "Shader replacements", Status::Bad, format!(
+        "{issue} Restore the entire shader-replace folder from the matching release."
+    )))
+}
+
+fn bundled_shader_issue(config: &Config, dir: &Path, launcher_build: &str) -> Option<Check> {
+    shader_pack_issue(bundled_fingerprint(dir), launcher_build, || {
+        // Like core_mismatch, leave wrapped installation validation to the
+        // platform. A missing selection belongs to the core path check.
+        let exe = &config.paths.larp_exe;
+        if crate::platform::WRAPPED || !exe.is_file() {
+            return None;
+        }
+        Some(SelectedRuntime::of(crate::updater::installed_build_id(exe), launcher_build))
+    })
+}
+
+/// Read-only preflight for Play and Prepare Shaders. Health also checks
+/// integrity on dev launchers, but never pairs them by release stamp.
+pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: &str) -> Option<String> {
+    let dir = root.join("shader-replace");
+    if launcher_build == "dev"
+        || (!config.paths.shader_replace.as_os_str().is_empty() && config.paths.shader_replace != dir)
+        || !dir.is_dir()
+        || dir.join(".vodka-build").exists()
+    {
+        return None;
+    }
+    bundled_shader_issue(config, &dir, launcher_build).map(|issue| issue.detail)
+}
+
 // Keep the existing foreign-file cleanup separate. Damaged shipped files
 // need to be restored, never offered to the user as safe to delete.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
+    let dir = root.join("shader-replace");
+    let launcher_build = env!("VODKA_BUILD_ID");
+    if !config.paths.shader_replace.as_os_str().is_empty()
+        && (launcher_build == "dev" || config.paths.shader_replace != dir)
+    {
         return shaders::check_shader_replace(config, root);
     }
-    let dir = root.join("shader-replace");
     let repair = restore_promoted_sidecars(config, &dir);
     let mut check = shaders::check_shader_replace(config, root);
-    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
+    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").exists() {
         return check;
     }
     if check.status != Status::Ok {
@@ -350,22 +420,15 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         }
         return check;
     }
-    let issue = match bundled_fingerprint(&dir) {
-        Ok(hash) if hash == SHADER_PACK_SHA256 => {
-            if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
-                RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
-            }) {
-                check.status = Status::Warn;
-                check.detail = format!("Retired shader file {retired} found. Restore shader-replace from the matching release.");
-            }
-            return check;
-        }
-        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
-        Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
-    };
-    check.status = Status::Bad;
-    check.fix = None;
-    check.detail = format!("{issue} Restore the entire shader-replace folder from the matching release.");
+    if let Some(issue) = bundled_shader_issue(config, &dir, launcher_build) {
+        return issue;
+    }
+    if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
+        RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
+    }) {
+        check.status = Status::Warn;
+        check.detail = format!("Retired shader file {retired} found. Restore shader-replace from the matching release.");
+    }
     check
 }
 
@@ -1108,6 +1171,47 @@ mod shared_tests {
     }
 
     #[test]
+    fn wide_tile_pack_requires_matching_release_and_warns_on_custom_cores() {
+        let launcher = "123456789abc-20261220123456";
+        let check = |runtime| shader_pack_issue(Ok(SHADER_PACK_SHA256.to_owned()), launcher, || runtime);
+        assert!(check(Some(SelectedRuntime::Paired)).is_none());
+        assert!(check(None).is_none());
+        for (id, version) in [
+            ("7fc1ea06e380-20261219040349", "v0.8.0"),
+            ("da4549a76632-20261219050901", "v0.8.1"),
+            ("abcdef123456-20261214000000", "build"),
+        ] {
+            let issue = check(Some(SelectedRuntime::of(Some(id.to_owned()), launcher))).unwrap();
+            assert_eq!(issue.status, Status::Bad);
+            assert!(issue.fix.is_none());
+            for term in [launcher, version, id, "9-bit", "horizontal shadow striping", "same release"] {
+                assert!(issue.detail.contains(term), "{}", issue.detail);
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("vodka.exe");
+        for bytes in ["MZ", "MZ\0VODKA-BUILD-ID:dev;"] {
+            fs::write(&exe, bytes).unwrap();
+            let runtime = SelectedRuntime::of(crate::updater::installed_build_id(&exe), launcher);
+            let issue = check(Some(runtime)).unwrap();
+            assert_eq!(issue.status, Status::Warn);
+            assert!(issue.fix.is_none());
+            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official vodka.exe"] {
+                assert!(issue.detail.contains(term), "{}", issue.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn dev_launchers_and_mismatched_packs_skip_the_runtime_scan() {
+        let unasked = || panic!("must not scan the runtime");
+        assert!(shader_pack_issue(Ok(SHADER_PACK_SHA256.to_owned()), "dev", unasked).is_none());
+        let issue = shader_pack_issue(Ok("other".to_owned()), "release", unasked).unwrap();
+        assert_eq!(issue.status, Status::Bad);
+        assert!(issue.fix.is_none() && issue.detail.contains("differ"));
+    }
+
+    #[test]
     fn bundled_integrity_errors_never_offer_cleanup_or_restrict_custom_packs() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
@@ -1125,7 +1229,13 @@ mod shared_tests {
         fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
         let check = check_shader_replace(&config, temp.path());
         assert!(check.detail.contains("Orphaned") && check.fix.is_none());
-        config.paths.shader_replace = dir;
+        config.paths.shader_replace = dir.clone();
+        // Naming the bundled directory explicitly must not bypass a release
+        // check. A genuinely separate override still belongs to the user.
+        let status = if env!("VODKA_BUILD_ID") == "dev" { Status::Ok } else { Status::Bad };
+        assert_eq!(check_shader_replace(&config, temp.path()).status, status);
+        config.paths.shader_replace = temp.path().join("custom");
+        fs::rename(dir, &config.paths.shader_replace).unwrap();
         assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
     }
 

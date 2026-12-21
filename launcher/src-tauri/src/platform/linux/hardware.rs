@@ -43,6 +43,15 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
     })
 }
 
+/// Whether a card is discrete. NVIDIA never ships an integrated GPU. Intel's
+/// iGPU is always PCI device 00:02.0, so Arc cards elsewhere are discrete.
+/// AMD APUs cannot be told apart by PCI alone, so AMD counts as discrete:
+/// the worst case is no selection, never the wrong one. An Intel card with
+/// an unknown slot is treated the same way.
+fn is_discrete(vendor: u32, slot: &str) -> bool {
+    !(vendor == 0x8086 && slot.ends_with("00:02.0"))
+}
+
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
     let mut inventory = Inventory::default();
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
@@ -140,10 +149,19 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
                 .to_owned(),
             Some(vendor),
             vram,
+            is_discrete(vendor, slot),
         ));
     }
     inventory.count = cards.len();
-    if let [(name, _, vendor, vram)] = cards.as_slice() {
+    // The guest renders on the only card, or on the only discrete one. Two or
+    // more discrete cards stay unselected (see the AMD+NVIDIA test).
+    let discrete: Vec<_> = cards.iter().filter(|c| c.4).collect();
+    let selected = match (cards.as_slice(), discrete.as_slice()) {
+        ([only], _) => Some(only),
+        (_, [one]) => Some(*one),
+        _ => None,
+    };
+    if let Some((name, _, vendor, vram, _)) = selected {
         hardware.arch = crate::hardware::architecture(Some(name));
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
@@ -151,7 +169,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
     if !cards.is_empty() {
         cards.sort();
         let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, d, _, _)| (g, d)).unzip();
+            cards.into_iter().map(|(g, d, ..)| (g, d)).unzip();
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
@@ -323,4 +341,61 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     assert!(check.detail.contains("Guest selection unverified"));
     assert!(hw.vendor_id.is_none() && hw.vram_bytes.is_none());
     assert_eq!(hw.arch, "unknown");
+}
+
+#[test]
+fn the_only_discrete_card_is_selected_beside_an_igpu() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    for (card, uevent) in [
+        ("card1", "PCI_ID=8086:4680\nPCI_SLOT_NAME=0000:00:02.0\n"),
+        ("card2", "PCI_ID=10DE:2216\nPCI_SLOT_NAME=0000:01:00.0\n"),
+    ] {
+        let d = root.join("sys/class/drm").join(card).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), uevent).unwrap();
+    }
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "00000000:01:00.0, NVIDIA GeForce RTX 3080, 10240");
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    assert_eq!(hw.arch, "ampere");
+    assert_eq!(hw.vram_bytes, Some(10240 * 1024 * 1024));
+    // A second NVIDIA card makes the choice ambiguous again.
+    let d = root.join("sys/class/drm/card3/device");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("uevent"), "PCI_ID=10DE:2216\nPCI_SLOT_NAME=0000:02:00.0\n").unwrap();
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "");
+    assert!(hw.vendor_id.is_none());
+    assert_eq!(hw.arch, "unknown");
+}
+
+#[test]
+fn selection_across_igpu_and_dgpu_combinations() {
+    const IGPU: &str = "8086:4680 0000:00:02.0";
+    const ARC: &str = "8086:56A0 0000:03:00.0";
+    const AMD: &str = "1002:73BF 0000:04:00.0";
+    const NV: &str = "10DE:2216 0000:01:00.0";
+    const NV2: &str = "10DE:2504 0000:02:00.0";
+    for (cards, want) in [
+        (&[IGPU][..], Some(0x8086)),
+        (&[IGPU, NV], Some(0x10de)),
+        (&[IGPU, AMD], Some(0x1002)),
+        (&[IGPU, ARC], Some(0x8086)),
+        (&[IGPU, ARC, NV], None),
+        (&[AMD, NV], None),
+        (&[NV, NV2], None),
+        (&[IGPU, NV, NV2], None),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        for (i, card) in cards.iter().enumerate() {
+            let (id, slot) = card.split_once(' ').unwrap();
+            let d = t.path().join(format!("sys/class/drm/card{i}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("uevent"), format!("PCI_ID={id}\nPCI_SLOT_NAME={slot}\n")).unwrap();
+        }
+        let mut hw = empty_hardware();
+        describe(&mut hw, t.path(), "");
+        assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
 }

@@ -8194,6 +8194,35 @@ mod scratch_pool_tests {
     }
 }
 
+/// A standalone compare runs on the submission's queue, unlike the sync
+/// and fetch lists which always run on graphics. Keep its allocator with it.
+struct CardChecks {
+    direct: Vec<Prelude>,
+    compute: Vec<Prelude>,
+}
+
+impl CardChecks {
+    fn pool(&mut self, kind: D3D12_COMMAND_LIST_TYPE) -> &mut Vec<Prelude> {
+        match kind {
+            D3D12_COMMAND_LIST_TYPE_DIRECT => &mut self.direct,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE => &mut self.compute,
+            _ => unreachable!("card compare on a non-rendering queue"),
+        }
+    }
+
+    fn take(&mut self, device: &ID3D12Device, queue: usize, compute_type: D3D12_COMMAND_LIST_TYPE) -> Prelude {
+        let kind = if queue == crate::queues::COMPUTE { compute_type } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        self.pool(kind).pop().or_else(|| Host::own_pair_for(device, kind)).unwrap_or_else(|| {
+            fail(format_args!("no host list for the compare of host copies in the card's memory"))
+        })
+    }
+
+    fn push(&mut self, pair: Prelude) {
+        // SAFETY: the completed list is still held by the pair.
+        self.pool(unsafe { pair.1.GetType() }).push(pair);
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -8204,7 +8233,7 @@ struct CardWork {
     sync: Vec<Prelude>,
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    check: CardChecks,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -11736,6 +11765,104 @@ fn late_blocked(copies: &SubmitCopies) -> Option<usize> {
     blocked_by(&copies.written, &copies.by_copy, &copies.items, true)
 }
 
+/// Pure step check for [`coalesce_blocked`]: returns `true` when `next_steps`
+/// contains an opaque [`Step::Run`] or when any CPU read in `next_steps` /
+/// `next_at_close` overlaps `earlier_writes` (sorted, merged half-open ranges).
+fn coalesce_steps_blocked(
+    earlier_writes: &[(usize, usize)],
+    next_steps: &[Step],
+    next_at_close: impl IntoIterator<Item = (usize, usize)>,
+) -> bool {
+    let has_writes = !earlier_writes.is_empty();
+    for step in next_steps {
+        match step {
+            Step::Run(_) => return true,
+            Step::Copy(dst, src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len))
+                    || touches(earlier_writes, *dst, dst.saturating_add(*len))
+                {
+                    return true;
+                }
+            }
+            Step::Fill(_, src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            Step::HostRead(src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            Step::Exact(_, addr, len, _) | Step::Refresh(_, addr, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *addr, addr.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_writes {
+        for (from, to) in next_at_close {
+            if from < to && touches(earlier_writes, from, to) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether coalescing `next` behind `earlier` into a single `execute_late`
+/// submission must be refused to preserve CPU-preparation vs GPU-write
+/// ordering: if `earlier` writes bytes that `next` reads during CPU
+/// preparation (or if `next` has an opaque [`Step::Run`]), merging them would
+/// let `next` prepare before `earlier` executes (`late_blocked` only sees
+/// flights already in `LINE`).
+pub(crate) fn coalesce_blocked<'a>(
+    earlier: impl Iterator<Item = &'a HostList>,
+    next: impl Iterator<Item = &'a HostList>,
+) -> bool {
+    let mut ranges = Vec::new();
+    for list in earlier {
+        {
+            let deferred = list.deferred();
+            // Recording already maintains the union of Step::GpuWrite ranges.
+            ranges.extend_from_slice(&deferred.gpu_writes);
+            for &(at, _, bytes) in &deferred.writes {
+                ranges.push((at, at.saturating_add(bytes)));
+            }
+            for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                if row > 0 && rows > 0 {
+                    let span = (rows - 1).saturating_mul(pitch).saturating_add(row);
+                    ranges.push((at, at.saturating_add(span)));
+                }
+            }
+            for rb in &deferred.readbacks {
+                ranges.extend_from_slice(&rb.ranges);
+            }
+        }
+        if list.has_dirty(DIRTY_CARD_DECLARED) {
+            for (_, addr, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                ranges.push((*addr, addr.saturating_add(*len)));
+            }
+        }
+        if list.has_dirty(DIRTY_CARD_CLOSED) {
+            for (_, addr, len, _) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                ranges.push((*addr, addr.saturating_add(*len)));
+            }
+        }
+    }
+    let mut written = Vec::new();
+    join_ranges(&mut written, ranges);
+    for list in next {
+        let deferred = list.deferred();
+        if coalesce_steps_blocked(&written, &deferred.copies, deferred.at_close.pending_reads()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pending writes can land between planning and the write-watch asking.
 /// Check them here, after any wait, using the original merge budget.
 fn stale_under_flights(spans: &[RefreshSpan]) -> bool {
@@ -12049,6 +12176,41 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     note_hitch_us(HITCH_RELAY_BASE + why.min(10), us);
+}
+
+/// The single copy slot of [`Host::read_now`]. If signalling or waiting fails,
+/// keep both resources with the list and allocator until its private fence
+/// confirms completion. An unsignalled copy can block further reads, but
+/// repeated requests cannot allocate more buffers behind it.
+struct ReadNow<T> {
+    sent: u64,
+    pending: Option<(T, T)>,
+}
+
+impl<T> ReadNow<T> {
+    fn take_completed(&mut self, done: u64) -> Option<T> {
+        if done == u64::MAX || done < self.sent {
+            return None;
+        }
+        self.pending.take().map(|(_, buffer)| buffer)
+    }
+
+    fn run<C, E>(
+        &mut self,
+        completed: impl Fn() -> u64,
+        record: impl FnOnce() -> Result<(C, T, T), E>,
+        execute_and_wait: impl FnOnce(C, u64) -> Result<(), E>,
+    ) -> Result<Option<T>, E> {
+        if self.pending.is_some() && self.take_completed(completed()).is_none() {
+            return Ok(None);
+        }
+        let (cmd, texture, buffer) = record()?;
+        self.sent += 1;
+        self.pending = Some((texture, buffer));
+        execute_and_wait(cmd, self.sent)?;
+        // A wake alone cannot prove that this copy completed.
+        Ok(self.take_completed(completed()))
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -12979,15 +13141,17 @@ impl Host {
     /// of their own, they keep their allocators.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
+        Self::own_pair_for(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    #[track_caller]
+    fn own_pair_for(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -14652,7 +14816,7 @@ impl Host {
             })?;
             Ok(CardWork {
                 sync: vec![list()?],
-                check: vec![list()?],
+                check: CardChecks { direct: vec![list()?], compute: Vec::new() },
                 fetch: list()?,
                 root,
                 pso,
@@ -14783,6 +14947,7 @@ impl Host {
     fn card_before(
         &self,
         submitted: &mut SubmissionGuard<'_>,
+        queue: usize,
         back: &[Declared],
         copies: Vec<CardCopy>,
         flown: bool,
@@ -15089,9 +15254,7 @@ impl Host {
         work.taken = compares.next;
         if !compares.runs.is_empty() {
             let check = new_tail_list_if_needed(tail.is_some(), || {
-                work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
-                    fail(format_args!("no host list for the compare of host copies in the card's memory"))
-                })
+                work.check.take(&self.device, queue, crate::queues::compute_type())
             });
             let list = tail.map(SubmissionTail::list).or_else(|| check.as_ref().map(|(_, list)| list))
                 .expect("an existing or new tail list");
@@ -15251,10 +15414,10 @@ impl Host {
         total: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
-            sent: u64,
+            copy: ReadNow<ID3D12Resource>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -15262,23 +15425,24 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list: None, fence, event, copy: ReadNow { sent: 0, pending: None } })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
+        if o.list.is_none() {
+            o.list = self.own_pair();
+        }
+        let ((allocator, list), fence, event) = (o.list.as_ref()?, &o.fence, o.event);
+        // SAFETY: the locked slot checks the last copy before reset and
+        // retains the resources until the fence completes. The footprints
+        // and subresources are in bounds, and the fence and event are ours.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            let record = || -> windows::core::Result<_> {
+                let buffer = self.read_back_buffer(Pool::ReadBack, total).ok_or_else(windows::core::Error::empty)?;
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -15295,20 +15459,32 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
+                Ok((list.cast::<ID3D12CommandList>()?, texture.clone(), buffer))
+            };
+            o.copy.run(|| fence.GetCompletedValue(), record, |cmd, sent| {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::residency::execute(graphics, &[Some(cmd)]);
                 graphics.Signal(fence, sent)?;
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
                 Ok(())
-            })()
+            })
         };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
-        }
+        let buffer = match ran {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) => return None,
+            Err(e) => {
+                // A failed Close permanently invalidates the list. Only
+                // recording failures are safe to discard immediately.
+                if o.copy.pending.is_none() {
+                    o.list = None;
+                }
+                tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+                return None;
+            }
+        };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -17090,7 +17266,9 @@ impl Host {
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
-        let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        let card = self.card_before(
+            &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
+        );
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -22096,7 +22274,8 @@ impl Host {
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
             let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
-                crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+                let inputs = crate::dlssfg::take_for_framewarp();
+                crate::framewarp::direct_inputs(drawn, inputs).and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
                     let target = crate::framewarp::record_warp(
                         self,
@@ -22306,6 +22485,16 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            if crate::dlssfg::dlss_wanted() {
+                static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
+                CHECK_RTSS.call_once(|| {
+                    if GetModuleHandleW(w!("RTSSHooks64.dll")).is_ok() {
+                        tracing::warn!(
+                            "RTSSHooks64.dll is loaded with DLSS Frame Generation. If the game crashes, close RTSS or set Application detection level to None for vodka.exe and restart the game."
+                        );
+                    }
+                });
+            }
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
@@ -25037,6 +25226,50 @@ mod target_views_and_card_before_tests {
     };
 
     #[test]
+    fn standalone_card_checks_reuse_lists_of_the_submitting_queue_type() {
+        use super::{CardChecks, Host};
+        use crate::queues::{COMPUTE, GRAPHICS};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // SAFETY: local WARP objects only. No list is ever submitted to a queue.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.unwrap();
+            let seed = Host::own_pair_for(&device, direct).unwrap();
+            let graphics_list = seed.1.clone();
+            let mut pool = CardChecks { direct: vec![seed], compute: Vec::new() };
+            // A compute submission without a tail must bypass the seeded direct pair.
+            let pair = pool.take(&device, COMPUTE, compute);
+            assert_eq!(pair.1.GetType(), compute);
+            let compute_list = pair.1.clone();
+            pool.push(pair);
+            for (queue, compute_type, expected) in [
+                (GRAPHICS, compute, &graphics_list),
+                (COMPUTE, direct, &graphics_list),
+                (COMPUTE, compute, &compute_list),
+            ] {
+                let pair = pool.take(&device, queue, compute_type);
+                assert_eq!(&pair.1, expected);
+                pair.0.Reset().unwrap();
+                pair.1.Reset(&pair.0, None).unwrap();
+                pair.1.Close().unwrap();
+                pool.push(pair);
+            }
+        }
+    }
+
+    #[test]
     fn retirement_only_invalidates_target_capable_resources() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let epoch = AtomicU64::new(1);
@@ -25344,6 +25577,41 @@ mod lazy_touch_and_submit_tests {
             copies.reset();
             assert!(copies.items.is_empty() && !copies.has_run);
         }
+    }
+
+    #[test]
+    fn coalesce_steps_blocks_overlapping_reads_and_opaque_run_but_allows_disjoint() {
+        let mut earlier_writes = Vec::new();
+        join_ranges(&mut earlier_writes, [(0x1000, 0x1040)]);
+
+        // Overlapping Fill, Copy (src or dst), HostRead, and AtClose pending reads must block coalescing.
+        let fill_overlap = [Step::Fill(0x5000, 0x1020, 0x10, StepFrom::FillTable)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &fill_overlap, []));
+
+        let copy_src_overlap = [Step::Copy(0x6000, 0x1038, 0x10, StepFrom::CopyRegion)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &copy_src_overlap, []));
+
+        let copy_dst_overlap = [Step::Copy(0x0FF0, 0x6000, 0x20, StepFrom::CopyRegion)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &copy_dst_overlap, []));
+
+        let host_read_overlap = [Step::HostRead(0x1000, 4, Box::new(|| {}))];
+        assert!(coalesce_steps_blocked(&earlier_writes, &host_read_overlap, []));
+
+        assert!(coalesce_steps_blocked(&earlier_writes, &[], [(0x1010, 0x1020)]));
+
+        // Opaque Step::Run must always keep the submission boundary, even with no earlier writes.
+        let opaque_run = [Step::Run(Box::new(|| {}))];
+        assert!(coalesce_steps_blocked(&[], &opaque_run, []));
+        assert!(coalesce_steps_blocked(&earlier_writes, &opaque_run, []));
+
+        // Disjoint control: B reads only outside A's written range -> coalescing allowed.
+        let disjoint = [
+            Step::Host(Box::new(|| {})),
+            Step::Fill(0x5000, 0x2000, 0x40, StepFrom::FillTable),
+            Step::Copy(0x6000, 0x3000, 0x40, StepFrom::CopyRegion),
+            Step::HostRead(0x4000, 0x10, Box::new(|| {})),
+        ];
+        assert!(!coalesce_steps_blocked(&earlier_writes, &disjoint, [(0x7000, 0x7020)]));
     }
 
     #[test]
@@ -26425,6 +26693,57 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+
+    #[test]
+    fn read_now_keeps_both_resources_and_blocks_reset_until_the_copy_finishes() {
+        use std::sync::Arc;
+        let mut read = ReadNow { sent: 0, pending: None };
+        let source = Arc::new("source");
+        let dest = Arc::new("destination");
+        let record = || Ok(((), source.clone(), dest.clone()));
+        // A failed signal or event registration after ExecuteCommandLists.
+        assert_eq!(read.run(|| 0, record, |(), sent| Err(sent)), Err(1));
+        for done in [0, u64::MAX, 0] {
+            assert_eq!(Arc::strong_count(&source), 2);
+            assert_eq!(Arc::strong_count(&dest), 2);
+            let blocked = read.run(
+                || done,
+                || -> Result<((), _, _), u64> { panic!("reset before completion") },
+                |(), _| panic!("overwrote a pending read"),
+            );
+            assert_eq!(blocked, Ok(None));
+        }
+        // Delayed completion permits reuse. A wake before the next fence
+        // value must not hand back the second buffer for mapping.
+        let wake = read.run(|| 1, record, |(), sent| {
+            assert_eq!(sent, 2);
+            Ok(())
+        });
+        assert_eq!(wake, Ok(None));
+        assert_eq!(Arc::strong_count(&source), 2);
+        assert_eq!(Arc::strong_count(&dest), 2);
+        let done = std::cell::Cell::new(2);
+        let buffer = read.run(|| done.get(), record, |(), sent| {
+            assert_eq!(sent, 3);
+            done.set(sent);
+            Ok(())
+        }).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&buffer, &dest));
+        drop(buffer);
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(Arc::strong_count(&dest), 1);
+    }
+
+    #[test]
+    fn read_now_record_failure_leaves_the_slot_available() {
+        let mut read = ReadNow { sent: 0, pending: None };
+        assert_eq!(read.run(|| 0, || Err("close"), |(), _| panic!("submitted")), Err("close"));
+        let next = read.run(|| 1, || Ok::<_, &str>(((), 1, 2)), |(), sent| {
+            assert_eq!(sent, 1);
+            Ok(())
+        });
+        assert_eq!(next, Ok(Some(2)));
     }
 }
 

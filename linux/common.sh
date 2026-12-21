@@ -107,12 +107,13 @@ find_proton() {
     done
     if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
         linux_path "$best"
-    elif [[ -n $experimental ]]; then
-        linux_path "$experimental"
     elif [[ -n $best || -n $unversioned ]]; then
         candidate=${best:-$unversioned}
-        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
+        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later.\n' "${candidate##*/}" >&2
         linux_path "$candidate"
+    elif [[ -n $experimental ]]; then
+        printf 'VODKA: Using Proton - Experimental. If launch hangs, install GE-Proton 11-16 or later or set PROTONPATH.\n' >&2
+        linux_path "$experimental"
     else
         die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
     fi

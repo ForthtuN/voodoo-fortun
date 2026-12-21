@@ -290,6 +290,84 @@ fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
     (colorref, luminance < 140.0)
 }
 
+// The main webview draws its own title bar. Tao still sets WS_CAPTION
+// on top-level windows and can restore it when changing window flags.
+#[cfg(windows)]
+mod custom_frame {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    unsafe extern "system" fn frame(
+        hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+    ) -> LRESULT {
+        // SAFETY: Windows passes a writable STYLESTRUCT for WM_STYLECHANGING.
+        // Leave extended styles and all resize, menu and minimize flags intact.
+        unsafe {
+            if msg == WM_STYLECHANGING && w.0 as i32 == GWL_STYLE.0 && l.0 != 0 {
+                (*(l.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
+            } else if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(frame), id);
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+    }
+
+    pub(super) fn install(hwnd: HWND) {
+        // SAFETY: installed on the owning UI thread. The callback holds no
+        // borrowed state. Refresh just the frame, without activation or moves.
+        unsafe {
+            if !SetWindowSubclass(hwnd, Some(frame), 1, 0).as_bool() {
+                return;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style & WS_CAPTION.0 != 0 {
+                SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION.0) as i32);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(), size_of_val(&corner) as u32);
+        }
+    }
+
+    #[test]
+    fn hidden_frame_keeps_resize_controls_without_native_caption() {
+        use windows::core::w;
+        // SAFETY: a hidden test window on this thread, destroyed before return.
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""),
+                WS_OVERLAPPEDWINDOW, 20, 20, 1040, 700, None, None, None, None).unwrap();
+            let initial = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let extended = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            assert_eq!(initial & WS_CAPTION.0, WS_CAPTION.0);
+            install(hwnd);
+            assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32, initial & !WS_CAPTION.0);
+            for flags in [initial ^ WS_MAXIMIZEBOX.0, initial] {
+                SetWindowLongW(hwnd, GWL_STYLE, flags as i32);
+                assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32, flags & !WS_CAPTION.0);
+            }
+            assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE), extended);
+            // Windows 10 does not expose the corner preference.
+            let mut corner = windows::Win32::Graphics::Dwm::DWMWCP_DEFAULT;
+            if windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw mut corner).cast(),
+                size_of_val(&corner) as u32,
+            ).is_ok() {
+                assert_eq!(corner, DWMWCP_ROUND);
+            }
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+}
+
 #[cfg(windows)]
 fn apply_windows_chrome(window: &Window, theme: Option<&Theme>) {
     use windows::Win32::Foundation::HWND;
@@ -387,6 +465,15 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     ));
     let webview = webview?;
     let window = webview.as_ref().window();
+    #[cfg(windows)]
+    if !config.decorations {
+        let frame_window = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(hwnd) = frame_window.hwnd() {
+                custom_frame::install(windows::Win32::Foundation::HWND(hwnd.0));
+            }
+        });
+    }
     #[cfg(windows)]
     apply_windows_chrome(&window, saved_config.as_ref().map(|c| &c.theme));
     if let Some(p) = restore {
@@ -678,13 +765,14 @@ mod tests {
         assert!(config.remember_window_state);
         config.remember_window_state = false;
         config.save(base).unwrap();
+        // Loading a legacy config can persist migrations before geometry is saved.
+        assert!(!Config::load(base).unwrap().remember_window_state);
         let path = base.join("launcher-config.json");
         let bytes = fs::read(&path).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["rememberWindowState"],
             false
         );
-        assert!(!Config::load(base).unwrap().remember_window_state);
         fs::write(base.join(FILE), "{invalid").unwrap();
         assert_eq!(read_saved(base), None);
         let mut cache = Cache {

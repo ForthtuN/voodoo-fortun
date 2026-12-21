@@ -503,10 +503,9 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[
-    ("rtss.exe", "RivaTuner Statistics Server"),
-    ("msiafterburner.exe", "MSI Afterburner"),
-];
+/// MSI Afterburner draws its on-screen display through RivaTuner Statistics
+/// Server, so Afterburner alone (overclocking, fan curves) hooks nothing.
+const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server")];
 
 pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list

@@ -16,3 +16,5 @@
 - [Rust PGO](https://doc.rust-lang.org/rustc/profile-guided-optimization.html): instrumented training, exact-source profile validation, optimized runtime packaging.
 
 - [Vodka 0.9.0 RC1](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0-rc.1): port Heap, RT, recording priority and verified PGO.
+
+- [Vodka 0.9.0 RC2](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0-rc.2): apply upstream buffer rollback to Heap V3.4.1.

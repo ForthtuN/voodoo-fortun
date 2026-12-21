@@ -522,10 +522,78 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     if is_fatal(fault.ExceptionCode) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        match first_chance_verdict(&FIRST_CHANCE_SITES, fault.ExceptionCode, fault.ExceptionAddress as usize) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Quiet => {}
+            FirstChance::Repeated(n) => report_repeated(fault.ExceptionCode as u32, fault.ExceptionAddress as usize, n),
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// The faulting instructions whose first-chance exceptions are counted.
+/// A loaded mod that catches its own access violations can raise thousands
+/// a second (#4772); a full report with a stack walk for each one costs the
+/// frame more than the fault. Past the table's size every site is reported.
+const FIRST_CHANCE_SITE_COUNT: usize = 64;
+/// Full reports for one faulting instruction; later ones only count, with a
+/// one-line summary at each power of two.
+const FIRST_CHANCE_REPORTS_PER_SITE: u32 = 8;
+
+struct FirstChanceSite {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl FirstChanceSite {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static FIRST_CHANCE_SITES: [FirstChanceSite; FIRST_CHANCE_SITE_COUNT] =
+    [const { FirstChanceSite::new() }; FIRST_CHANCE_SITE_COUNT];
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    /// The full report.
+    Report,
+    /// Counted only.
+    Quiet,
+    /// A one-line summary: the site has been seen this many times.
+    Repeated(u32),
+}
+
+/// What a first-chance exception `code` at `at` gets: lock-free, so it is
+/// safe in the vectored handler on any thread. Only access violations are
+/// limited, the repeating fault of #4772. Every other code keeps its full
+/// report: a heap corruption needs the preopened heap report, and a stack
+/// overflow the report that skips module lookup ([`report`]), which the
+/// one-line summary's [`location`] would not.
+fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering;
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = match site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
+        if owner != at {
+            continue;
+        }
+        let n = site.seen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        return if n <= FIRST_CHANCE_REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if n.is_power_of_two() {
+            FirstChance::Repeated(n)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -807,6 +875,23 @@ fn report_to_sinks(
 fn report_line(out: &mut dyn Write, line: &str) {
     let _ = out.write_all(line.as_bytes());
     let _ = out.write_all(b"\n");
+}
+
+/// One line for a first-chance exception site past its full reports
+/// ([`first_chance_verdict`]), to stderr only.
+fn report_repeated(code: u32, at: usize, n: u32) {
+    report_to_sinks(None, &mut SehStderr, |out| {
+        report_line(
+            out,
+            fixed!(
+                1000,
+                "larp: repeated first-chance exception {code:#010x} at {} seen {n} times; reports after the first {} left out",
+                location(at).as_str(),
+                FIRST_CHANCE_REPORTS_PER_SITE
+            )
+            .as_str(),
+        )
+    });
 }
 
 /// At a title assertion the texture-request lists can show how wide a
@@ -1458,6 +1543,64 @@ mod heap_report {
             write_core(stderr, record, context, low, high);
         }
         write_frames(stderr, &frames[..count]);
+    }
+}
+
+#[cfg(test)]
+mod first_chance_tests {
+    use super::{
+        EXCEPTION_ACCESS_VIOLATION as AV, EXCEPTION_STACK_OVERFLOW, FATAL, FIRST_CHANCE_REPORTS_PER_SITE, FirstChance,
+        FirstChanceSite, HEAP_CORRUPTION, first_chance_verdict,
+    };
+
+    #[test]
+    fn only_access_violations_are_limited_at_an_exhausted_site() {
+        let sites = [const { FirstChanceSite::new() }; 4];
+        for _ in 0..=FIRST_CHANCE_REPORTS_PER_SITE * 4 {
+            first_chance_verdict(&sites, AV, 0x1000);
+        }
+        assert_ne!(first_chance_verdict(&sites, AV, 0x1000), FirstChance::Report);
+        for code in [HEAP_CORRUPTION, EXCEPTION_STACK_OVERFLOW] {
+            for _ in 0..100 {
+                assert_eq!(first_chance_verdict(&sites, code, 0x1000), FirstChance::Report, "{code:#x}");
+            }
+        }
+        for code in FATAL.into_iter().filter(|&code| code != AV) {
+            assert_eq!(first_chance_verdict(&sites, code, 0x1000), FirstChance::Report, "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn a_repeating_site_is_reported_a_few_times_then_summarized() {
+        let sites = [const { FirstChanceSite::new() }; 4];
+        for _ in 0..FIRST_CHANCE_REPORTS_PER_SITE {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x1000), FirstChance::Report);
+        }
+        let mut summaries = Vec::new();
+        for _ in FIRST_CHANCE_REPORTS_PER_SITE..1024 {
+            match first_chance_verdict(&sites, AV, 0x1000) {
+                FirstChance::Quiet => {}
+                FirstChance::Repeated(n) => summaries.push(n),
+                FirstChance::Report => panic!("reported again past the limit"),
+            }
+        }
+        assert_eq!(summaries, [16, 32, 64, 128, 256, 512, 1024]);
+        // Another site still gets its own full reports.
+        assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Report);
+    }
+
+    #[test]
+    fn a_full_table_and_a_null_address_still_report() {
+        let sites = [const { FirstChanceSite::new() }; 2];
+        for at in [0x10, 0x20] {
+            for _ in 0..=FIRST_CHANCE_REPORTS_PER_SITE {
+                first_chance_verdict(&sites, AV, at);
+            }
+        }
+        for _ in 0..100 {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x30), FirstChance::Report);
+            assert_eq!(first_chance_verdict(&sites, AV, 0), FirstChance::Report);
+        }
     }
 }
 

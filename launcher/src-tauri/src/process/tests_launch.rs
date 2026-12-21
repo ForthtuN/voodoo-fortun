@@ -34,6 +34,8 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         cfg.paths.larp_exe = root.join("larp.exe");
         cfg.launch.rt = "off".into();
         cfg.launch.subrender_workers = workers;
+        cfg.launch.rain_fix = false;
+        cfg.rain_fix_default_v090 = false;
         let path = root.join("launcher-config.json");
         let original = serde_json::to_vec(&cfg).unwrap();
         fs::write(&path, &original).unwrap();

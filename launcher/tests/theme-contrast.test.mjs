@@ -84,16 +84,23 @@ test('theme defaults keep descriptions and warnings readable on their actual sur
   }
 })
 
-test('both support links use opaque official brand ink on readable resting and hover backgrounds', () => {
+test('header links keep readable opaque text at rest and on hover in every theme', () => {
   const shell = css('shell.css')
   const link = shell.split('\n.rail-link {')[1].split('}')[0]
   assert.match(link, /color: var\(--link-fg\);/)
-  for (const selector of ['.rail-link', '.rail-link.kofi']) {
+  assert.match(link, /background: var\(--link-bg\);/)
+  assert.match(shell, /\.rail-link:hover\s*{\s*background: var\(--link-hi\);/)
+  for (const selector of ['.rail-link', '.rail-link.website', '.rail-link.kofi']) {
     const rules = shell.split('\n' + selector + ' {')[1].split('}')[0]
-    const fg = rules.split('--link-fg: ')[1].split(';')[0]
-    for (const key of ['--link-bg', '--link-hi']) {
-      const color = rules.split(key + ': ')[1].split(';')[0]
-      readable(selector + ' ' + key, rgb(fg), rgb(color))
+    for (const { id, tokens } of PALETTE_PRESETS) {
+      const color = key => {
+        const value = rules.split(key + ': ')[1].split(';')[0]
+        const token = /^var\(--([\w-]+)\)$/.exec(value)
+        return rgb(token ? tokens[token[1]] : value)
+      }
+      for (const key of ['--link-bg', '--link-hi']) {
+        readable(id + ' ' + selector + ' ' + key, color('--link-fg'), color(key))
+      }
     }
   }
   for (const tag of ['strong', 'small']) {

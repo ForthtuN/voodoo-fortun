@@ -492,12 +492,23 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // The old block's entry goes while `at` is still ours: once the inner
+        // realloc moves the block, another thread may be given `at` and
+        // record its own block there, which a clear after it would remove.
+        // Until the add below (or the re-add on failure), a snapshot of the
+        // table can miss this block for that brief window; it is counted
+        // again once the realloc returns.
+        big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { self.0.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if moved.is_null() {
+            // The block stays where it was; its entry goes back. If the table
+            // filled up in between, the re-add is dropped like any add to a
+            // full table: the block is then uncounted until it is freed.
+            big(at, layout.size(), true);
+        } else {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
             big(moved, size, true);
         }
         moved
@@ -1699,5 +1710,119 @@ mod timing_tests {
         }
         assert_eq!(sum, groups.total);
         assert_eq!((sum.calls, sum.ns), (6, 600_000));
+    }
+}
+
+#[cfg(test)]
+mod realloc_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout};
+
+    const MB: usize = 1 << 20;
+    /// Addresses the fake allocators hand out; never dereferenced.
+    const OLD: usize = 0x7100_0000_0000;
+    const NEW: usize = 0x7200_0000_0000;
+    const FILLER: usize = 0x7300_0000_0000;
+    /// The failing test's own, so the tests may run side by side.
+    const FAIL_OLD: usize = 0x7400_0000_0000;
+    const FAIL_NEW: usize = 0x7500_0000_0000;
+
+    /// Frees, on drop (also when an assertion fails), the made-up blocks a
+    /// test leaves allocated, as `(address, bytes)`, through `Counting`: every
+    /// count the test added to [`OWN`] and the big-block table is taken back
+    /// by the same path a real release takes, and no shared counter is reset
+    /// under tests running beside it.
+    struct Frees(&'static [(usize, usize)]);
+
+    impl Drop for Frees {
+        fn drop(&mut self) {
+            for &(at, bytes) in self.0 {
+                let layout = Layout::from_size_align(bytes, 8).unwrap();
+                // SAFETY: a fake allocator; nothing is dereferenced.
+                unsafe { Counting(At(0)).dealloc(at as *mut u8, layout) };
+            }
+        }
+    }
+
+    /// Hands out `self.0` for every allocation.
+    struct At(usize);
+
+    unsafe impl GlobalAlloc for At {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            self.0 as *mut u8
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+    }
+
+    /// Moves every block it reallocates to [`NEW`], and before returning
+    /// lets another allocation (as another thread's would) take the address
+    /// it just freed: 48 MiB at [`OLD`].
+    struct MovesAndReuses;
+
+    unsafe impl GlobalAlloc for MovesAndReuses {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            unreachable!()
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+        unsafe fn realloc(&self, _: *mut u8, _: Layout, _: usize) -> *mut u8 {
+            let reused = Layout::from_size_align(48 * MB, 8).unwrap();
+            // SAFETY: a fake allocator; nothing is dereferenced.
+            unsafe { Counting(At(OLD)).alloc(reused) };
+            NEW as *mut u8
+        }
+    }
+
+    /// A realloc that fails: null, the block left where it is.
+    struct Fails;
+
+    unsafe impl GlobalAlloc for Fails {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            unreachable!()
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+        unsafe fn realloc(&self, _: *mut u8, _: Layout, _: usize) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+    }
+
+    /// The big-block entries at `at`, in bytes.
+    fn big_at(at: usize) -> Vec<u64> {
+        BIG_AT
+            .iter()
+            .zip(&BIG_BYTES)
+            .filter(|(p, _)| p.load(Relaxed) == at)
+            .map(|(_, b)| b.load(Relaxed))
+            .collect()
+    }
+
+    #[test]
+    fn a_moving_realloc_keeps_the_entry_of_a_block_made_at_the_old_address() {
+        let _frees = Frees(&[(NEW, 128 * MB), (OLD, 48 * MB)]);
+        let filler = Layout::from_size_align(32 * MB, 8).unwrap();
+        let old = Layout::from_size_align(64 * MB, 8).unwrap();
+        // SAFETY: fake allocators; nothing is dereferenced.
+        unsafe {
+            // A free slot before the moved block's, for the reuse to take.
+            Counting(At(FILLER)).alloc(filler);
+            let at = Counting(At(OLD)).alloc(old);
+            Counting(At(FILLER)).dealloc(FILLER as *mut u8, filler);
+            Counting(MovesAndReuses).realloc(at, old, 128 * MB);
+        }
+        assert_eq!(big_at(NEW), [(128 * MB) as u64]);
+        assert_eq!(big_at(OLD), [(48 * MB) as u64]);
+    }
+
+    #[test]
+    fn a_failed_realloc_keeps_the_old_entry() {
+        let _frees = Frees(&[(FAIL_OLD, 64 * MB)]);
+        let old = Layout::from_size_align(64 * MB, 8).unwrap();
+        // SAFETY: fake allocators; nothing is dereferenced.
+        let failed = unsafe {
+            let at = Counting(At(FAIL_OLD)).alloc(old);
+            Counting(Fails).realloc(at, old, 128 * MB)
+        };
+        assert!(failed.is_null());
+        assert_eq!(big_at(FAIL_OLD), [(64 * MB) as u64]);
+        assert_eq!(big_at(FAIL_NEW), Vec::<u64>::new());
     }
 }

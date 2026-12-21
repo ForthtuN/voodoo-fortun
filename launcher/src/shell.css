@@ -318,6 +318,12 @@ select:disabled {
   transition: background 120ms ease;
 }
 
+.rail-link.website {
+  --link-bg: var(--surface);
+  --link-hi: var(--surface-hover);
+  --link-fg: var(--fg);
+}
+
 .rail-link.kofi {
   --link-bg: #72a4f2;
   --link-hi: #86b2f5;
