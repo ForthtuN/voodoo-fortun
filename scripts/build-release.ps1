@@ -268,6 +268,22 @@ if (-not $AllowDirty) {
 # Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
 # CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
+
+# The unchanged RC1 shaders can be packaged byte-for-byte from the official
+# Windows archive when the runner's installed DXC emits different binaries.
+# Keep the normal build and source-set checks above, plus the same pin below.
+if ($VerifiedRc1ShaderArchive) {
+    $referenceCommit = 'a9189406079d42f53ef37981b7666cd488f23504'
+    $referenceZipSha = '2FBCE2C0AA4C9348FC5FB81EEE0820B31E991A84F2AF7E042981616B9AC0CB90'
+    if ($version -cne '0.9.0-rc.1' -or
+        (Get-FileHash -LiteralPath $VerifiedRc1ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
+        throw 'Expected the original checksum-verified VODKA 0.9.0 RC1 portable archive.'
+    }
+    git -C $repo diff --quiet $referenceCommit HEAD -- shaders apps/larp/build.rs apps/larp/build_support crates/larp-shader crates/larp-gpu/src/retired_shaders.rs
+    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official RC1.' }
+
+}
+
 $baseVersion = ($version -split '-', 2)[0]
 $changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
@@ -483,19 +499,7 @@ foreach ($source in $sources) {
     }
 }
 
-# The unchanged RC1 shaders can be packaged byte-for-byte from the official
-# Windows archive when the runner's installed DXC emits different binaries.
-# Keep the normal build and source-set checks above, plus the same pin below.
 if ($VerifiedRc1ShaderArchive) {
-    $referenceCommit = 'a9189406079d42f53ef37981b7666cd488f23504'
-    $referenceZipSha = '2FBCE2C0AA4C9348FC5FB81EEE0820B31E991A84F2AE042981616B9AC0CB90'
-    if ($version -cne '0.9.0-rc.1' -or
-        (Get-FileHash -LiteralPath $VerifiedRc1ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
-        throw 'Expected the original checksum-verified VODKA 0.9.0 RC1 portable archive.'
-    }
-    git -C $repo diff --quiet $referenceCommit HEAD -- shaders apps/larp/build.rs apps/larp/build_support crates/larp-shader crates/larp-gpu/src/retired_shaders.rs
-    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official RC1.' }
-
     $referenceOutput = Join-Path (Join-Path $repo 'target') ('official-rc1-shaders-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($referenceOutput)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
