@@ -14,6 +14,9 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: '1.98.1-x86_64-pc-windows-msvc'
   CARGO_TERM_COLOR: always
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
   upstream-gpu:
@@ -95,9 +98,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: core.autocrlf
-      GIT_CONFIG_VALUE_0: 'false'
       PGO_TRAINING_RUN: '49965970304'
       PGO_TRAINING_COMMIT: '18ed43dc9b67b97da0b21523648676093f0ef63d'
       PGO_PROFILE_SHA256: 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12'
