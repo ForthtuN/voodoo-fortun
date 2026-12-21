@@ -125,7 +125,10 @@ jobs:
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected source commit.' }
           if (-not (Test-Path -LiteralPath $env:VODKA_PGO_PROFILE -PathType Leaf)) { throw 'Missing verified PGO profile.' }
-          & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE
+          $official = Join-Path $env:RUNNER_TEMP 'vodka-official-v0.9.0-rc.1.zip'
+          curl.exe --fail --location --silent --show-error https://github.com/skuza-oss/vodka/releases/download/v0.9.0-rc.1/vodka-win64.zip --output $official
+          if ($LASTEXITCODE -ne 0) { throw 'Official RC1 shader reference could not be downloaded.' }
+          & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE -VerifiedRc1ShaderArchive $official
           if (-not $?) { throw 'Release build failed.' }
       - name: Frontend regression tests
         working-directory: launcher

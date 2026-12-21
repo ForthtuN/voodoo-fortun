@@ -50,6 +50,7 @@ param(
     [string]$BuildId,
     [switch]$AllowDirty,
     [string]$PgoProfdata,
+    [string]$VerifiedRc1ShaderArchive,
     [string]$Toolchain,
     [switch]$SkipManifestCheck,
     [switch]$Help
@@ -482,7 +483,43 @@ foreach ($source in $sources) {
     }
 }
 
-# Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the compiled
+# The unchanged RC1 shaders can be packaged byte-for-byte from the official
+# Windows archive when the runner's installed DXC emits different binaries.
+# Keep the normal build and source-set checks above, plus the same pin below.
+if ($VerifiedRc1ShaderArchive) {
+    $referenceCommit = 'a9189406079d42f53ef37981b7666cd488f23504'
+    $referenceZipSha = '2FBCE2C0AA4C9348FC5FB81EEE0820B31E991A84F2AE042981616B9AC0CB90'
+    if ($version -cne '0.9.0-rc.1' -or
+        (Get-FileHash -LiteralPath $VerifiedRc1ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
+        throw 'Expected the original checksum-verified VODKA 0.9.0 RC1 portable archive.'
+    }
+    git -C $repo diff --quiet $referenceCommit HEAD -- shaders apps/larp/build.rs apps/larp/build_support crates/larp-shader crates/larp-gpu/src/retired_shaders.rs
+    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official RC1.' }
+
+    $referenceOutput = Join-Path (Join-Path $repo 'target') ('official-rc1-shaders-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($referenceOutput)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifiedRc1ShaderArchive).Path)
+    try {
+        $entries = @($archive.Entries | Where-Object { $_.Name -and $_.FullName.StartsWith('shader-replace/', [StringComparison]::Ordinal) })
+        if ($entries.Count -ne $shaderFiles.Count) { throw 'Official and compiled shader file counts differ.' }
+        foreach ($name in @($shaderFiles.Keys)) {
+            $entry = @($entries | Where-Object { $_.FullName -ceq "shader-replace/$name" })
+            if ($entry.Count -ne 1 -or $entry[0].Length -le 0) { throw "Missing or duplicate official shader: $name" }
+            $output = Join-Path $referenceOutput $name
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $output, $false)
+            if ($name -notlike '*.dxil' -and
+                (Get-FileHash -LiteralPath $output).Hash -cne (Get-FileHash -LiteralPath $shaderFiles[$name].FullName).Hash) {
+                throw "Official shader metadata differs from the verified source metadata: $name"
+            }
+            $shaderFiles[$name] = Get-Item -LiteralPath $output
+        }
+    } finally { $archive.Dispose() }
+    Write-Host "Using $($shaderFiles.Count) unchanged, checksum-verified official RC1 shader files."
+}
+
+# Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the packaged
 # shader pack (name, NUL, raw file SHA-256 in ordinal byte order) so a release can
 # never ship with a stale fingerprint that flags healthy installs as "Fix needed".
 $pcsetupPath = Join-Path $launcherDir 'src-tauri\src\pcsetup.rs'
