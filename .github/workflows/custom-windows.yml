@@ -95,6 +95,9 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
       PGO_TRAINING_RUN: '49965970304'
       PGO_TRAINING_COMMIT: '18ed43dc9b67b97da0b21523648676093f0ef63d'
       PGO_PROFILE_SHA256: 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12'
@@ -121,9 +124,6 @@ jobs:
       - name: Build and verify the official portable package layout
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected source commit.' }
-          git config --local core.autocrlf false
-          git checkout-index --force --all
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot restore exact tracked shader bytes.' }
           if (-not (Test-Path -LiteralPath $env:VODKA_PGO_PROFILE -PathType Leaf)) { throw 'Missing verified PGO profile.' }
           & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE
           if (-not $?) { throw 'Release build failed.' }
