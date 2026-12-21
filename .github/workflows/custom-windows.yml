@@ -121,7 +121,8 @@ jobs:
       - name: Build and verify the official portable package layout
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected source commit.' }
-          git -c core.autocrlf=false checkout-index -f -- $(git ls-files -- shaders crates/larp-shader/translation/manifest.txt)
+          git config --local core.autocrlf false
+          git checkout-index --force --all
           if ($LASTEXITCODE -ne 0) { throw 'Cannot restore exact tracked shader bytes.' }
           if (-not (Test-Path -LiteralPath $env:VODKA_PGO_PROFILE -PathType Leaf)) { throw 'Missing verified PGO profile.' }
           & ./scripts/build-release.ps1 -SkipInstaller -Toolchain $env:RUSTUP_TOOLCHAIN -PgoProfdata $env:VODKA_PGO_PROFILE
