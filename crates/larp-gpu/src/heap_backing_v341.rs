@@ -2051,7 +2051,7 @@ fn place_piece(
         drop(buffer);
         drop(unknown);
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(%error, ?kind, size, "upload buffer refused its heap piece, falling back to committed buffers"));
+        SAID.call_once(|| tracing::warn!(%error, kind = kind as usize, size, "upload buffer refused its heap piece, falling back to committed buffers"));
         return None;
     }
     Some(buffer)
