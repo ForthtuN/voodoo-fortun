@@ -248,18 +248,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if s.is_default_value(value) {
         return Some(None);
     }
-    if let Some(i) = s
-        .choices
-        .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
-    {
-        return Some(Some(i));
-    }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+    s.choice_index(value).map(Some)
 }
 
 /// Overlay percentages accept 85, 85% and the equivalent factor 0.85.
@@ -400,6 +389,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::PanelKey => {
+            let trimmed = text.trim();
+            match parse(s, trimmed) {
+                Some(Some(index)) => {
+                    let choice = s.choices[index];
+                    return Some((choice.text.to_owned(), choice.value));
+                }
+                Some(None) => return None,
+                None => {
+                    tracing::warn!(
+                        "settings: ignoring {var}={text} (not a supported overlay key; F10 is reserved)"
+                    );
+                    return None;
+                }
+            }
+        }
         Target::PanelScale => match s.key {
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
             "menu_scale" => parse_panel_scale_env(&text, 75, 115),
@@ -491,7 +496,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
-        Target::PanelScale => panels::apply(def, value),
+        Target::PanelKey | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
         Target::PerfAlerts => {
@@ -557,6 +562,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PanelKey
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -995,6 +1001,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
+            | Target::PanelKey
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
@@ -1051,6 +1058,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
+            | Target::PanelKey
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
@@ -2117,6 +2125,7 @@ mod tests {
         press(UP); // Overlay opacity
         press(UP); // Settings menu size
         press(UP); // Performance overlay position
+        press(UP); // Performance overlay key
         press(UP); // Performance overlay size
         if case == "50" {
             // An invalid override leaves the saved choice editable.

@@ -244,6 +244,9 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+pub(crate) const TRIGGER_STRENGTHS: &[&str] = &["strong", "medium", "weak", "off"];
+pub(crate) const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "amber", "magenta", "white"];
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct SettingsProfile {
     pub launch: LaunchOptions,
@@ -356,6 +359,137 @@ impl Config {
         }
     }
 
+    // Older configs, hand-edited files, and inactive profiles can hold values
+    // this build rejects. Repair them before profile migration so one unknown
+    // value cannot turn a default config into "Profile 1", break profile
+    // switching, or block every save and the Play button.
+    fn repair_launch_options(launch: &mut LaunchOptions, scope: &str) -> bool {
+        let mut dirty = false;
+        let defaults = LaunchOptions::default();
+        let workers = launch.subrender_workers;
+        if workers != 0 && !(5..=8).contains(&workers) {
+            launch.subrender_workers = workers.clamp(5, 8);
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): subrender_workers {workers} -> {}",
+                launch.subrender_workers
+            );
+            dirty = true;
+        }
+        if launch.rt != "hardware" {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): rt {:?} -> \"hardware\"",
+                launch.rt
+            );
+            launch.rt = "hardware".into();
+            dirty = true;
+        }
+        if !SUPPORTED_GAME_LANGUAGES.contains(&launch.game_language.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): game_language {:?} -> \"auto\"",
+                launch.game_language
+            );
+            launch.game_language = "auto".into();
+            dirty = true;
+        }
+        if !CONSOLES.contains(&launch.console.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): console {:?} -> {:?}",
+                launch.console, defaults.console
+            );
+            launch.console = defaults.console;
+            dirty = true;
+        }
+        if !resolution_supported(&launch.resolution) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): resolution {:?} -> {:?}",
+                launch.resolution, DEFAULT
+            );
+            launch.resolution = DEFAULT.into();
+            dirty = true;
+        }
+        if !DLSS_PRESETS.contains(&launch.dlss_preset.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dlss_preset {:?} -> {:?}",
+                launch.dlss_preset, DEFAULT
+            );
+            launch.dlss_preset = DEFAULT.into();
+            dirty = true;
+        }
+        if !DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dlss_int8 {:?} -> {:?}",
+                launch.dlss_int8, defaults.dlss_int8
+            );
+            launch.dlss_int8 = defaults.dlss_int8;
+            dirty = true;
+        }
+        if !PREPARE_MODES.contains(&launch.prepare_mode.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): prepare_mode {:?} -> {:?}",
+                launch.prepare_mode, defaults.prepare_mode
+            );
+            launch.prepare_mode = defaults.prepare_mode;
+            dirty = true;
+        }
+        if launch.mip_bias.is_some_and(|value| !value.is_finite()) {
+            eprintln!("Repaired invalid launcher config ({scope}): non-finite mip_bias -> None");
+            launch.mip_bias = None;
+            dirty = true;
+        }
+        if !budget_mb_supported(launch.stream_budget) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): stream_budget {:?} -> None",
+                launch.stream_budget
+            );
+            launch.stream_budget = None;
+            dirty = true;
+        }
+        if !budget_mb_supported(launch.card_budget) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): card_budget {:?} -> None",
+                launch.card_budget
+            );
+            launch.card_budget = None;
+            dirty = true;
+        }
+        if !dstorage_supported(launch.dstorage_cache_gb) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dstorage_cache_gb {:?} -> None",
+                launch.dstorage_cache_gb
+            );
+            launch.dstorage_cache_gb = None;
+            dirty = true;
+        }
+        if !TRIGGER_STRENGTHS.contains(&launch.ds_trigger_strength.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): ds_trigger_strength {:?} -> {:?}",
+                launch.ds_trigger_strength, defaults.ds_trigger_strength
+            );
+            launch.ds_trigger_strength = defaults.ds_trigger_strength;
+            dirty = true;
+        }
+        if !LIGHTBAR_MODES.contains(&launch.ds_lightbar.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): ds_lightbar {:?} -> {:?}",
+                launch.ds_lightbar, defaults.ds_lightbar
+            );
+            launch.ds_lightbar = defaults.ds_lightbar;
+            dirty = true;
+        }
+        if launch
+            .kept_mips_mb
+            .is_some_and(|amount| !(1..=MAX_BUDGET_MB).contains(&amount))
+        {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): kept_mips_mb {:?} -> None",
+                launch.kept_mips_mb
+            );
+            launch.kept_mips_mb = None;
+            dirty = true;
+        }
+        dirty
+    }
+
     pub fn load(base: &Path) -> Result<Self> {
         match Self::read_saved(base)? {
             Some(mut config) => {
@@ -365,27 +499,47 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
-                let workers = config.launch.subrender_workers;
-                if workers != 0 && !(5..=8).contains(&workers) {
-                    config.launch.subrender_workers = workers.clamp(5, 8);
-                    dirty = true;
-                }
-                if config.launch.rt != "hardware" {
-                    config.launch.rt = "hardware".into();
-                    dirty = true;
-                }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
-                    config.language = default_language();
-                    dirty = true;
-                }
-                if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
-                    config.launch.game_language = "auto".into();
+                    let fallback = default_language();
+                    eprintln!(
+                        "Repaired invalid launcher config: language {:?} -> {:?}",
+                        config.language, fallback
+                    );
+                    config.language = fallback;
                     dirty = true;
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
-                if config.migrate_profiles() || dirty {
-                    let _ = config.save(base);
+                dirty |= Self::repair_launch_options(&mut config.launch, "active");
+                for (name, profile) in &mut config.profiles {
+                    dirty |= Self::repair_launch_options(&mut profile.launch, name);
+                }
+                let migrated = config.migrate_profiles();
+                if !theme_preset_supported(&config.theme.preset) {
+                    let fallback = Theme::default().preset;
+                    eprintln!(
+                        "Repaired invalid launcher config: theme.preset {:?} -> {:?}",
+                        config.theme.preset, fallback
+                    );
+                    config.theme.preset = fallback;
+                    dirty = true;
+                }
+                let colors = config.theme.colors.len();
+                config
+                    .theme
+                    .colors
+                    .retain(|key, value| valid_theme_color(key, value));
+                if config.theme.colors.len() != colors {
+                    eprintln!(
+                        "Repaired invalid launcher config: dropped {} invalid theme color(s)",
+                        colors - config.theme.colors.len()
+                    );
+                    dirty = true;
+                }
+                if migrated || dirty {
+                    if let Err(error) = config.save(base) {
+                        eprintln!("Could not save repaired launcher config: {error:#}");
+                    }
                 }
                 Ok(config)
             }
@@ -416,14 +570,7 @@ impl Config {
             "Choose a console"
         );
         ensure!(
-            options.resolution == DEFAULT
-                || SETTINGS.iter().any(|def| {
-                    def.key == "resolution"
-                        && def
-                            .choices
-                            .iter()
-                            .any(|choice| choice.text == options.resolution)
-                }),
+            resolution_supported(&options.resolution),
             "Choose a supported resolution"
         );
         ensure!(
@@ -463,34 +610,49 @@ impl Config {
             ("Card budget", options.card_budget),
         ] {
             ensure!(
-                value.is_none_or(|amount| (MIN_MEMORY_BUDGET_MB..=MAX_BUDGET_MB).contains(&amount)),
+                budget_mb_supported(value),
                 "{label} must be at least {MIN_MEMORY_BUDGET_MB} MB (in megabytes, e.g. 6144 for 6 GB)"
             );
         }
         ensure!(
-            options
-                .dstorage_cache_gb
-                .is_none_or(|amount| amount <= MAX_CACHE_GB),
+            dstorage_supported(options.dstorage_cache_gb),
             "DirectStorage cache cap is too large"
         );
-        ensure!(
-            matches!(
-                self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
-            ),
-            "Unknown theme"
-        );
+        ensure!(theme_preset_supported(&self.theme.preset), "Unknown theme");
         for (key, value) in &self.theme.colors {
-            let digits = value.strip_prefix('#').unwrap_or("");
-            ensure!(
-                THEME_TOKENS.contains(&key.as_str())
-                    && digits.len() == 6
-                    && digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
-                "Invalid theme color {key}"
-            );
+            ensure!(valid_theme_color(key, value), "Invalid theme color {key}");
         }
         Ok(())
     }
+}
+
+fn resolution_supported(value: &str) -> bool {
+    value == DEFAULT
+        || SETTINGS.iter().any(|def| {
+            def.key == "resolution" && def.choices.iter().any(|choice| choice.text == value)
+        })
+}
+
+fn theme_preset_supported(value: &str) -> bool {
+    matches!(
+        value,
+        "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
+    )
+}
+
+fn valid_theme_color(key: &str, value: &str) -> bool {
+    let digits = value.strip_prefix('#').unwrap_or("");
+    THEME_TOKENS.contains(&key)
+        && digits.len() == 6
+        && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+}
+
+fn budget_mb_supported(amount: Option<u64>) -> bool {
+    amount.is_none_or(|amount| (MIN_MEMORY_BUDGET_MB..=MAX_BUDGET_MB).contains(&amount))
+}
+
+fn dstorage_supported(amount: Option<u64>) -> bool {
+    amount.is_none_or(|amount| amount <= MAX_CACHE_GB)
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -896,6 +1058,83 @@ mod tests {
             assert!(migrate_core_for_build(&mut paths, Some(dir.path()), current));
             assert_eq!(paths.larp_exe, bundled);
         }
+    }
+
+    #[test]
+    fn invalid_saved_values_are_repaired_before_they_block_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"language":"obsolete","launch":{"console":"series-z","resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":1e39,"streamBudget":511,"cardBudget":18446744073709551615,"dstorageCacheGb":18446744073709551615},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.language, "auto");
+        assert_eq!(loaded.launch.console, "series-s");
+        assert_eq!(loaded.launch.resolution, DEFAULT);
+        assert_eq!(loaded.launch.prepare_mode, "full");
+        assert_eq!(loaded.launch.dlss_preset, DEFAULT);
+        assert_eq!(loaded.launch.stream_budget, None);
+        assert_eq!(loaded.launch.dlss_int8, "off");
+        assert_eq!(loaded.launch.mip_bias, None);
+        assert_eq!(loaded.launch.card_budget, None);
+        assert_eq!(loaded.launch.dstorage_cache_gb, None);
+        assert_eq!(loaded.theme.preset, "ember");
+        assert_eq!(loaded.theme.colors.len(), 1);
+        assert_eq!(loaded.theme.colors["bg"], "#123abc");
+        assert!(loaded.launch.rain_fix);
+        assert!(loaded.rain_fix_default_v090);
+        // The repair is persisted, so the next launch starts from valid values.
+        let text = fs::read_to_string(&path).unwrap();
+        for stale in [
+            "xyzxyz",
+            "obsolete",
+            "9999x9999",
+            "series-z",
+            "weird",
+            "m-int4",
+            "18446744073709551615",
+        ] {
+            assert!(!text.contains(stale), "{stale} left in {text}");
+        }
+        assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+    }
+
+    #[test]
+    fn repairs_legacy_default_before_profile_migration_and_repairs_inactive_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615,"dsTriggerStrength":"max","dsLightbar":"strobe","keptMipsMb":0},"settings":{}}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        // Repairing the invalid resolution before migrate_profiles keeps an
+        // otherwise default legacy config on "Default" instead of "Profile 1".
+        assert_eq!(loaded.active_profile, "Default");
+        assert_eq!(loaded.launch.resolution, DEFAULT);
+        let old = &loaded.profiles["Old"];
+        assert_eq!(old.launch.resolution, DEFAULT);
+        assert_eq!(old.launch.dlss_preset, DEFAULT);
+        assert_eq!(old.launch.stream_budget, None);
+        assert_eq!(old.launch.card_budget, None);
+        assert_eq!(old.launch.dstorage_cache_gb, None);
+        assert_eq!(old.launch.ds_trigger_strength, "strong");
+        assert_eq!(old.launch.ds_lightbar, "dynamic");
+        assert_eq!(old.launch.kept_mips_mb, None);
+        // Switching to the repaired inactive profile must succeed without invalid-profile.
+        let (switched, _) = crate::profiles::edit(
+            dir.path(),
+            loaded,
+            crate::profiles::Action::Select("Old".into()),
+        )
+        .unwrap();
+        assert_eq!(switched.active_profile, "Old");
+        assert_eq!(switched.launch.kept_mips_mb, None);
     }
 
     #[test]

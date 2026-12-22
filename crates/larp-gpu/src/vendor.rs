@@ -196,6 +196,10 @@ pub(crate) struct HostPolicy {
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    /// Maximum builds between UAV barriers, or zero for hazard-based ordering only.
+    pub rt_max_concurrent_builds: u32,
+    pub stage_post_build_in_vram: bool,
+    pub rr_preset_f_driver_check: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -211,6 +215,7 @@ impl HostPolicy {
     ) -> Self {
         let family = GpuFamily::detect(vendor, device_id, name);
         let amd = vendor == Vendor::Amd;
+        let rdna2 = family == GpuFamily::Rdna2;
         let native_nvidia = vendor == Vendor::Nvidia && !wine;
         let nvidia_wine = vendor == Vendor::Nvidia && wine;
         let driver_version = if !wine && family == GpuFamily::NvidiaBlackwell {
@@ -287,7 +292,22 @@ impl HostPolicy {
                 _ => native_nvidia && family != GpuFamily::NvidiaBlackwell,
             },
             keep_updatable_rt_whole: nvidia_wine,
-            order_rt_position_copies: nvidia_wine,
+            // The #4910 workarounds can hang RDNA 3 and 4 (#4979).
+            order_rt_position_copies: match setting("LARP_RT_ORDER_POSITION_COPIES").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => nvidia_wine || rdna2,
+            },
+            // Limit long runs of independent builds on RDNA 2 (#4910).
+            rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if rdna2 { 4 } else { 0 }),
+            stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => rdna2,
+            },
+            rr_preset_f_driver_check: native_nvidia,
             bvh_fences: amd,
         }
     }
@@ -346,6 +366,7 @@ impl HostPolicy {
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
+            (self.stage_post_build_in_vram, "stage-post-build-in-vram"),
             (self.bvh_fences, "bvh-fences"),
             (emit::heap_first_lane_enabled(), "heap-first-lane"),
             (emit::coherent_views_enabled(), "coherent-views"),
@@ -364,6 +385,7 @@ impl HostPolicy {
         let active: Vec<_> = quirks.into_iter().filter_map(|(on, name)| on.then_some(name)).collect();
         tracing::info!(
             vendor = ?self.vendor, family = ?self.family,
+            rt_max_concurrent_builds = self.rt_max_concurrent_builds,
             vendor_id = format_args!("{:#06x}", self.vendor.id()),
             device = format_args!("{:#06x}", self.device_id),
             driver = driver.as_deref(), quirks = %active.join(","),
@@ -966,15 +988,33 @@ mod tests {
                 ] {
                     assert_eq!(flag, amd);
                 }
-                for flag in [
-                    p.limit_pager_budget,
-                    p.whole_buffers,
-                    p.keep_updatable_rt_whole,
-                    p.order_rt_position_copies,
-                ] {
+                let rdna2 = amd && id == 0x73df;
+                assert_eq!(p.order_rt_position_copies, rdna2 || (nv && wine));
+                assert_eq!(p.stage_post_build_in_vram, rdna2);
+                assert_eq!(p.rt_max_concurrent_builds, if rdna2 { 4 } else { 0 });
+                for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rt_build_overrides_allow_unbounded_batches_and_preserve_invalid_defaults() {
+        for (pci, id, order, batch, stage, expected) in [
+            (AMD, 0x73bf, " 0 ", "0", " 0 ", (false, 0, false)),
+            (AMD, 0x73bf, "auto", "-1", "auto", (true, 4, true)),
+            (AMD, 0x744c, "0", " 8 ", " 1 ", (false, 8, true)),
+            (AMD, 0x7550, "1", "0", "auto", (true, 0, false)),
+            (NVIDIA, 0x2684, "1", "2", "1", (true, 2, true)),
+        ] {
+            let p = HostPolicy::detect(Vendor::from(pci), id, "", false, || None, |key| match key {
+                "LARP_RT_ORDER_POSITION_COPIES" => Ok(order.into()),
+                "LARP_RT_MAX_BATCH" => Ok(batch.into()),
+                "LARP_RT_STAGE_POST_BUILD" => Ok(stage.into()),
+                _ => Err(VarError::NotPresent),
+            });
+            assert_eq!((p.order_rt_position_copies, p.rt_max_concurrent_builds, p.stage_post_build_in_vram), expected);
         }
     }
 
@@ -1389,10 +1429,7 @@ mod tests {
             ("host.rs", "let wine = on_wine();"),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
-            (
-                "pipeline/blobs.rs",
-                "if DIR.get().is_none() || !crate::host::on_wine() {",
-            ),
+            ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
             (
                 "pipeline/make.rs",
                 "fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {",

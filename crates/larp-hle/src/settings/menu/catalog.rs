@@ -295,13 +295,15 @@ options! {
     }
     OVERLAYS("Overlays") {
         "panel_scale" => row("Performance overlay size",
-            "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
+            "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
+        "panel_key" => row("Performance overlay key",
+            "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut."),
         "panel_position" => row("Performance overlay position",
-            "Choose which corner of the screen shows F9."),
+            "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",
             "Resize the F10 menu and its text. The menu stays centered.").slider(),
         "overlay_opacity" => row("Overlay opacity",
-            "Lower values show more of the game behind F9, F10 and notices. Text stays solid.").slider(),
+            "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",
             "Auto warns you when VRAM, memory or shader compilation lowers your FPS. \
              Always shows what is holding your FPS back at the top of the screen."),
@@ -475,6 +477,15 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
+        ("panel_key", "pageup") => "Page Up",
+        ("panel_key", "pagedown") => "Page Down",
+        ("panel_key", "scrolllock") => "Scroll Lock",
+        ("panel_key", "printscreen") => "Print Screen",
+        ("panel_key", name) => {
+            let mut label = name.to_owned();
+            label[..1].make_ascii_uppercase();
+            return label.into();
+        }
         ("panel_position", "top-left") => "Top left",
         ("panel_position", "top-right") => "Top right",
         ("panel_position", "bottom-left") => "Bottom left",
@@ -537,8 +548,8 @@ pub(super) fn kind(def: &Setting) -> Kind {
 
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
-    // NGX style numbers are identifiers. Show the same order as the launcher.
-    if def.key == "neural_rendering_style" {
+    // Identifiers follow launcher order, not numeric magnitude.
+    if matches!(def.key, "neural_rendering_style" | "panel_key") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
@@ -635,6 +646,10 @@ mod tests {
         assert_eq!(steps("neural_rendering_strength"), ["20%", "40%", "60%", "80%", "100%"]);
         assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
         assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
+        assert_eq!(steps("panel_key"), [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert",
+            "Home", "End", "Page Up", "Page Down", "Pause", "Scroll Lock", "Print Screen", "Off",
+        ]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
         assert_eq!(steps("display_mode"), ["Windowed", "Borderless"]);
         let scales = steps("scaling_mode");

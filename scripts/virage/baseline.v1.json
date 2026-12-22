@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "release": "v0.9.0-rc.3",
+  "commit": "b0c053da7b81",
+  "fixCommit": "85f93228d0be",
+  "recordedUtc": "2026-12-21T07:35:00Z",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3070",
+    "vramMib": 8017
+  },
+  "settings": {
+    "console": "series-s",
+    "resolution": "1920x1080",
+    "upscaler": "dlss",
+    "upscalerScale": "quality",
+    "dlssPreset": "k",
+    "frameGeneration": "off",
+    "frameRateCap": 1000
+  },
+  "gate": {
+    "hardFpsDropPct": 15.0,
+    "yellowFpsDropPct": 5.0,
+    "minH50DoubleFloor": 8.0,
+    "minThinWaitDoubleFloorMs": 10.0,
+    "minHitchLinesForThinMedian": 3,
+    "maxCardCopiesPerFrame": 50.0,
+    "maxCardBarriersPerFrame": 100.0
+  },
+  "routes": {
+    "city-cpu-night": {
+      "track": "city-cpu-night.toml",
+      "resolution": "1920x1080",
+      "upscalerScale": "quality",
+      "fps": 41.13,
+      "fps1PctLow": 24.03,
+      "p99Ms": 38.03,
+      "h50": 2.5,
+      "h100": 0.0,
+      "maxThinWaitMs": 4.0
+    },
+    "fast-drive": {
+      "track": "vodka-fast-drive-visual.toml",
+      "resolution": "1920x1080",
+      "upscalerScale": "quality",
+      "fps": 43.28,
+      "fps1PctLow": 23.51,
+      "p99Ms": 38.47,
+      "h50": 5.0,
+      "h100": 0.0,
+      "maxThinWaitMs": 5.0
+    }
+  },
+  "pgoTrainLegs": [
+    {
+      "tag": "city",
+      "route": "city-cpu-night",
+      "track": "city-cpu-night.toml",
+      "resolution": "1280x720",
+      "upscalerScale": "0.333333",
+      "frameCap": 1000,
+      "expectedFps": 34.0,
+      "refH50": 6.0,
+      "refThinWaitMs": 8.0
+    },
+    {
+      "tag": "nine",
+      "route": "city-cpu-night",
+      "track": "nine1nine-night.toml",
+      "resolution": "1920x1080",
+      "upscalerScale": "quality",
+      "frameCap": 1000,
+      "expectedFps": 23.0,
+      "refH50": 12.0,
+      "refThinWaitMs": 8.0
+    },
+    {
+      "tag": "fastdrive",
+      "route": "fast-drive",
+      "track": "vodka-fast-drive-visual.toml",
+      "resolution": "1920x1080",
+      "upscalerScale": "quality",
+      "frameCap": 1000,
+      "expectedFps": 28.0,
+      "refH50": 15.0,
+      "refThinWaitMs": 8.0
+    }
+  ]
+}

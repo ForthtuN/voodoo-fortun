@@ -2323,11 +2323,12 @@ pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
                     }
                 }
                 // The render-phase fence has cleared AT_PHASES and the
-                // queue can be empty. Keep feeding through the scan too.
+                // queue can be empty. Keep feeding through the cache scan
+                // and the first creation of the indirect clamp.
                 feeder();
                 WARMING_CACHE.store(true, Ordering::Relaxed);
                 let _warming = Warming;
-                drivercache::warm_at_startup();
+                drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some());
             });
         }
         result

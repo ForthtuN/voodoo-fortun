@@ -456,6 +456,16 @@ test('resetting Controls saves mouse and keyboard preferences together and keeps
   assert.deepEqual(state.bindingsState.keys.Horn, ['Z'])
 })
 
+test('the overlay shortcut stays editable when the launch overlay is off', () => {
+  const { state } = resetFixture()
+  state.renderFieldByKey = key => key
+  state.hdrSliderFields = []
+  state.config.launch.perfOverlay = false
+  const html = state.fields(['panel_scale', 'panel_key'])
+  assert.match(html, /panel_key/)
+  assert.doesNotMatch(html, /panel_scale/)
+})
+
 test('the F10 rain override is hidden at default, counted when set, and cleared by Game reset', async () => {
   const { state, changed } = resetFixture()
   state.renderFieldByKey = key => key

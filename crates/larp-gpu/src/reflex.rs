@@ -10,10 +10,9 @@
 //! no such driver), so the layer gives both from what it knows of the
 //! title's frame:
 //!
-//! - The sleep and the simulation's markers stand around the title's
-//!   in-game tick (`larp_game::hooks::Hooks::ingame_tick`), on its update
-//!   thread: the tick runs the job graph that reads the pads, updates the
-//!   game, then waits for the render thread and builds the frame's draws.
+//! - The update thread sleeps and starts simulation at the in-game tick.
+//!   Simulation ends at the frame heap flip, before waiting for the render
+//!   thread, or at tick return if the tick never produced a frame.
 //! - The submission begins where the title's submit thread begins a frame
 //!   (the origin event, [`crate::frame`]) and ends before pacing or, for an
 //!   unpaced frame, at present preparation. Only the title's actual swap
@@ -1320,10 +1319,8 @@ struct Frames {
     /// The driver's low latency mode is off for now, with the mode still on
     /// for everything else ([`Frames::pace`]).
     paused: bool,
-    /// The frame of the tick being run (only the update thread ticks), and
-    /// the last one whose heaps flipped.
+    /// Open simulation, consumed by the first heap flip or by tick return.
     tick: Option<u64>,
-    flipped: u64,
     /// The frame the update thread has built and the render thread has not
     /// begun, 0 for none.
     built: u64,
@@ -1396,18 +1393,21 @@ impl Frames {
         true
     }
 
-    /// The tick has returned: its simulation's end, if its start was in
-    /// this activation.
-    fn tick_ended(&mut self, mark: &mut impl FnMut(u64, Kind)) {
-        if let Some(frame) = self.tick.take() {
-            mark(frame, Kind::SimulationEnd);
-        }
+    /// The first heap flip and tick return share a single simulation end.
+    fn finish_simulation(&mut self, mark: &mut impl FnMut(u64, Kind)) -> Option<u64> {
+        let frame = self.tick.take()?;
+        mark(frame, Kind::SimulationEnd);
+        Some(frame)
     }
 
-    /// The update thread flipped the heaps ([`frame_built`]).
-    fn built(&mut self) {
-        if let Some(frame) = self.tick
-            && std::mem::replace(&mut self.flipped, frame) != frame
+    /// A state change can return without building a frame.
+    fn tick_ended(&mut self, mark: &mut impl FnMut(u64, Kind)) {
+        let _ = self.finish_simulation(mark);
+    }
+
+    /// The update thread is about to flip the heaps ([`frame_built`]).
+    fn built(&mut self, mark: &mut impl FnMut(u64, Kind)) {
+        if let Some(frame) = self.finish_simulation(mark)
             && std::mem::replace(&mut self.built, frame) != 0
         {
             NOT_BEGUN.fetch_add(1, Relaxed);
@@ -1599,8 +1599,8 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
-    if ACTIVE.load(Relaxed) {
-        frames().built();
+    if ACTIVE.load(Relaxed) && let Some(api) = api() {
+        frames().built(&mut |frame, kind| mark(api, frame, kind));
     }
 }
 
@@ -2836,7 +2836,7 @@ mod tests {
                         self.f.tick_begun(a, frame, &mut mark);
                     }
                 }
-                "flip" => self.f.built(),
+                "flip" => self.f.built(&mut mark),
                 "end" => self.f.tick_ended(&mut mark),
                 "post" => self.f.posted(0, &mut number),
                 "submit" => self.f.submit_begun(&mut number, &mut mark),
@@ -2892,6 +2892,31 @@ mod tests {
         "pace_wait", "pace_wait", "present_prepare", "post", "present_call_begin", "present_call_end", "present_finish",
         "submit", "present_prepare", "present_call_begin", "present_call_end", "present_finish",
     ];
+
+    #[test]
+    fn first_flip_ends_simulation_before_return_and_only_posts_once() {
+        let mut s = Script::run(&["sleep", "tick", "flip"]);
+        assert!(s.has(1, Kind::SimulationEnd));
+        assert_eq!(s.f.built, 1);
+        for event in ["post", "flip", "end", "end"] {
+            s.step(event);
+        }
+        assert_eq!(s.f.built, 0);
+        assert_eq!(s.f.posted.front(), Some(&(1, true)));
+        consistent(&s.marks, "duplicate flip and tick return");
+    }
+
+    #[test]
+    fn tick_return_closes_only_a_simulation_without_a_flip() {
+        let mut s = Script::run(&["sleep", "tick", "flip", "end", "post", "sleep", "tick"]);
+        assert!(!s.has(2, Kind::SimulationEnd));
+        for event in ["end", "flip", "end"] {
+            s.step(event);
+        }
+        assert!(s.has(1, Kind::SimulationEnd) && s.has(2, Kind::SimulationEnd));
+        assert_eq!(s.f.built, 0);
+        consistent(&s.marks, "tick with no flip");
+    }
 
     #[test]
     fn pacing_ends_submission_once_and_only_dxgi_marks_the_present() {

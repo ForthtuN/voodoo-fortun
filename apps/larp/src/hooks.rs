@@ -1372,9 +1372,8 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// Start Reflex simulation after the driver's sleep. The frame heap flip
+/// ends it before render synchronization. Tick return covers ticks with no flip.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };

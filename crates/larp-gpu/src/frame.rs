@@ -212,6 +212,7 @@ struct Timer {
     generation: u64,
     interval: Duration,
     clocks: [Clock; EVENT_KINDS],
+    flip_interval: Duration,
     // A restart drops the old history. A flip still waiting on that cap
     // can finish without publishing its release into the new controller.
     pacer: Option<Arc<Mutex<framepace::Pacer>>>,
@@ -219,7 +220,28 @@ struct Timer {
 
 impl Timer {
     fn new(start: Instant, interval: Duration, first: u64) -> Self {
-        Self { generation: 0, interval, clocks: [Clock { start, first }; EVENT_KINDS], pacer: None }
+        Self { generation: 0, interval, clocks: [Clock { start, first }; EVENT_KINDS], flip_interval: interval, pacer: None }
+    }
+
+    fn event_interval(&mut self, kind: u32, last: u64, hold_ns: u64) -> Duration {
+        if kind != FLIP {
+            return self.interval;
+        }
+        let period = if hold_ns == 0 { self.interval } else { self.interval.min(Duration::from_nanos(hold_ns)) };
+        if period != self.flip_interval {
+            // Keep the last tick's time fixed. Repricing an entire session at the
+            // new period could otherwise add seconds to the next wait on release.
+            let c = &mut self.clocks[FLIP as usize];
+            if let Ok(ticks) = u32::try_from(last.saturating_sub(c.first))
+                && let Some(span) = self.flip_interval.checked_mul(ticks)
+                && let Some(at) = c.start.checked_add(span)
+            {
+                c.start = at;
+                c.first = c.first.max(last);
+            }
+            self.flip_interval = period;
+        }
+        period
     }
 
     fn flip_pacer(
@@ -274,6 +296,17 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
+// Separate from the title interval used by adaptive pacing, streaming and divisor selection.
+static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn hold_to_vblanks(hold: Option<Duration>) {
+    let ns = hold.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    VBLANK_HOLD_NS.store(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn adaptive_holding() -> bool {
+    framepace::ADAPTIVE_HOLDING.load(Ordering::Relaxed)
+}
 
 /// Effective base interval at the last wait, or zero before the first wait.
 pub(crate) fn interval_us() -> u32 {
@@ -287,13 +320,13 @@ pub fn configure_fps(fps: Option<u32>) {
 
 /// Apply a live F10 cap immediately, including the title's commit window.
 pub fn apply_live_fps(fps: Option<u32>) {
-    clock().apply(fps, None, current());
+    change_cap(|clock| clock.apply(fps, None, current()));
 }
 
 /// Returning to the title's own value still needs the brief commit
 /// protection, but must not leave a configured cap behind.
 pub fn restore_title_fps(fps: Option<u32>) {
-    clock().apply(None, fps, current());
+    change_cap(|clock| clock.apply(None, fps, current()));
 }
 
 /// Turn adaptive flip pacing on or off while the title runs. The next
@@ -333,6 +366,14 @@ impl FrameClock {
         let mut timer = Timer::new(Instant::now(), interval, first);
         timer.generation = self.timer.as_ref().map_or(0, |old| old.generation.wrapping_add(1));
         self.timer = Some(timer);
+    }
+
+    fn publish_holding(&self, owner: &Arc<Mutex<framepace::Pacer>>, holding: bool) {
+        if let Some(current) = self.timer.as_ref().and_then(|t| t.pacer.as_ref())
+            && Arc::ptr_eq(current, owner)
+        {
+            framepace::ADAPTIVE_HOLDING.store(holding, Ordering::Relaxed);
+        }
     }
 
     fn complete(&mut self, index: usize, generation: u64, plan: &Plan, arrival: Instant) {
@@ -390,6 +431,19 @@ fn clock() -> std::sync::MutexGuard<'static, FrameClock> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Publish a reset only when the live clock actually changed. Repeated title
+/// requests for the same interval must preserve both the hold and its controller.
+fn change_cap<T>(change: impl FnOnce(&mut FrameClock) -> T) -> T {
+    let mut clock = clock();
+    let generation = clock.timer.as_ref().map(|timer| timer.generation);
+    let result = change(&mut clock);
+    if generation != clock.timer.as_ref().map(|timer| timer.generation) {
+        framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+        hold_to_vblanks(None);
+    }
+    result
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -400,7 +454,7 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = clock().apply_title_interval(length, current());
+    let interval = change_cap(|clock| clock.apply_title_interval(length, current()));
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     S_OK
 }
@@ -691,15 +745,32 @@ pub(crate) extern "system" fn wait(
         let previous = clock.last[index];
         let timer = clock.timer_at(now);
         let interval = timer.interval;
+        let generating = kind == FLIP && crate::dlssfg::OBSERVED.generating();
+        let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
+            VBLANK_HOLD_NS.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let period = timer.event_interval(kind, previous, hold_ns);
         let c = &mut timer.clocks[index];
         let start = c.start;
-        let plan = c.plan_with_rebase(now, interval, previous, limit, pacing);
-        let pacer = timer.flip_pacer(kind, &plan, pacing, kind == FLIP && crate::dlssfg::OBSERVED.generating());
+        let plan = c.plan_with_rebase(now, period, previous, limit, pacing);
+        let pacer = timer.flip_pacer(kind, &plan, pacing, generating);
+        if kind == FLIP && timer.pacer.is_none() {
+            framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+        }
         (start, interval, timer.generation, plan, now, pacer)
     };
     let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
     INTERVAL_US.store(interval_us, Ordering::Relaxed);
     let sample = plan.sample(pacer.as_deref(), now, interval_us, limit);
+    // Check ownership only on transitions. A restart or FG may have retired
+    // this controller between planning and sampling, while CLOCK was released.
+    if let (Some(sample), Some(owner)) = (&sample, &pacer)
+        && sample.holding() != adaptive_holding()
+    {
+        clock().publish_holding(owner, sample.holding());
+    }
     let Plan { poll, mut hr, target, planned, .. } = plan;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
@@ -789,6 +860,54 @@ mod tests {
 
     const PACED: Pacing = Pacing { replay: false, rebase: true, catch_up: false, adaptive: false };
     const ADAPTIVE: Pacing = Pacing { adaptive: true, ..PACED };
+
+    #[test]
+    fn vblanks_yield_to_the_live_adaptive_controller_until_it_stops() {
+        let mut now = Instant::now();
+        let mut clock = FrameClock::default();
+        let timer = clock.timer_at(now);
+        let mut last = 0;
+        for _ in 0..40 {
+            now += Duration::from_millis(31);
+            let plan = flip(timer, now, last, SIXTIETH, ADAPTIVE);
+            last = plan.tick;
+            now += plan.planned;
+        }
+        let owner = timer.pacer.clone().unwrap();
+        let mut sample = owner.lock().unwrap();
+        clock.publish_holding(&owner, sample.holding());
+        assert!(adaptive_holding());
+        sample.arrived(now + Duration::from_secs(2), 16_667);
+        clock.publish_holding(&owner, sample.holding());
+        assert!(!adaptive_holding());
+        clock.restart(Duration::from_millis(25));
+        clock.publish_holding(&owner, true);
+        assert!(!adaptive_holding(), "a retired wait cannot re-engage the guard");
+    }
+
+    #[test]
+    fn vblanks_shorten_only_flip_without_restarting_or_feeding_back_into_the_cap() {
+        let start = Instant::now();
+        let cap = Duration::from_micros(33_333);
+        let held = Duration::from_micros(33_300);
+        let mut timer = Timer::new(start, cap, 0);
+        let pacer = Arc::new(Mutex::new(framepace::Pacer::default()));
+        timer.pacer = Some(pacer.clone());
+        let base = interval_us();
+        hold_to_vblanks(Some(held));
+        let ns = VBLANK_HOLD_NS.load(Ordering::Relaxed);
+        hold_to_vblanks(None);
+        assert_eq!(VBLANK_HOLD_NS.load(Ordering::Relaxed), 0);
+        assert_eq!(timer.event_interval(ORIGIN, 0, ns), cap);
+        assert_eq!(timer.event_interval(FLIP, 0, ns), held);
+        assert_eq!(timer.event_interval(FLIP, 90_000, 0), cap);
+        assert_eq!(timer.clocks[FLIP as usize].start, start + held * 90_000);
+        assert_eq!(timer.event_interval(FLIP, 90_000, u64::MAX), cap);
+        assert_eq!(timer.interval, cap);
+        assert_eq!(interval_us(), base);
+        assert_eq!(timer.generation, 0);
+        assert!(Arc::ptr_eq(timer.pacer.as_ref().unwrap(), &pacer));
+    }
 
     /// Complete a flip at its planned deadline without changing global clocks.
     fn flip(timer: &mut Timer, now: Instant, last: u64, limit: Duration, pacing: Pacing) -> Plan {

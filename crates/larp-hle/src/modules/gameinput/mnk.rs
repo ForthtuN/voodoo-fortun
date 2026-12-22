@@ -56,6 +56,10 @@ static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 /// Monotonic revision incremented on every live edit to `bindings.ini`.
 static CONFIG_REV: AtomicU64 = AtomicU64::new(1);
 
+pub(super) fn capturing_rebind() -> bool {
+    REBIND_CAPTURING.load(Acquire)
+}
+
 pub(crate) fn set_capturing_rebind(on: bool) {
     REBIND_MOUSE_VK.store(0, Relaxed);
     REBIND_CAPTURING.store(on, Release);
@@ -734,6 +738,7 @@ fn is_unbound(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "" | "none" | "unbound" | "off")
 }
 
+#[derive(Clone)]
 struct Bindings {
     enabled: bool,
     buttons: Vec<(u8, u32)>,
@@ -784,6 +789,20 @@ struct Bindings {
 }
 
 impl Bindings {
+    fn resolve_flight(&mut self) {
+        self.flight = FlightControls::resolve(self, FlightLayout::Pilot);
+        self.drone_flight = FlightControls::resolve(self, FlightLayout::Drone);
+        self.tenkeyless_flight = None;
+        if self.native_actions.aircraft_bumper_yaw && self.aircraft_tenkeyless {
+            let alternate = FlightControls::resolve(self, FlightLayout::Tenkeyless);
+            if !alternate.pitch[0].is_empty() && !alternate.roll[0].is_empty() {
+                self.tenkeyless_flight = Some(alternate);
+            } else {
+                tracing::warn!("AircraftTenkeyless needs four compatible keyboard look directions; using the regular aircraft bindings");
+            }
+        }
+    }
+
     fn flight_for(&self, seat: Seat, overlay: bool) -> &FlightControls {
         if seat == Seat::DronePilot {
             return &self.drone_flight;
@@ -801,7 +820,7 @@ const STOCK_AIRCRAFT_GEAR: u8 = b'G';
 
 /// Resolve collisions once per bindings revision. Keep the original lists for
 /// F10, including alternates that may become available after another edit.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FlightControls {
     pitch: [Vec<u8>; 2],
     yaw: [u8; 2],
@@ -830,9 +849,9 @@ impl FlightControls {
         let fire = if extras { b.aircraft_fire } else { 0 };
         let overlaps = |a, b| key_sides(a).iter().any(|side| key_sides(b).contains(side));
         let occupied = |vk, include_look| {
-            // F5–F10 and the sensitivity brackets run before gameplay sampling
+            // Host shortcuts and the sensitivity brackets run before gameplay sampling
             // or change modes. They cannot supply a reliable flight control.
-            if matches!(vk, 0x74..=0x79 | 0xDB | 0xDD) {
+            if matches!(vk, 0x74..=0x77 | 0x79 | 0xDB | 0xDD) || super::is_perf_key(vk) {
                 return true;
             }
             yaw.into_iter().chain([b.right_stick_mouse])
@@ -1509,16 +1528,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     b.bound_pad = b.buttons.iter().fold(0, |mask, &(_, bit)| mask | bit)
         | if b.axes[0].is_empty() { 0 } else { LT }
         | if b.axes[1].is_empty() { 0 } else { RT };
-    b.flight = FlightControls::resolve(&b, FlightLayout::Pilot);
-    b.drone_flight = FlightControls::resolve(&b, FlightLayout::Drone);
-    if b.native_actions.aircraft_bumper_yaw && b.aircraft_tenkeyless {
-        let alternate = FlightControls::resolve(&b, FlightLayout::Tenkeyless);
-        if !alternate.pitch[0].is_empty() && !alternate.roll[0].is_empty() {
-            b.tenkeyless_flight = Some(alternate);
-        } else {
-            tracing::warn!("AircraftTenkeyless needs four compatible keyboard look directions; using the regular aircraft bindings");
-        }
-    }
+    b.resolve_flight();
     let axes = &b.axes[..b.active_axis_count()];
     let occupied = |key| {
         b.buttons.iter().any(|&(vk, _)| vk == key)
@@ -1643,8 +1653,20 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
+static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
+
+/// Only the flight layouts cache reserved keys. Refresh an existing
+/// snapshot without initializing M&K or touching the bindings file.
+pub(super) fn refresh_flight_keys() {
+    let Some(Some(live)) = STORE.get() else { return };
+    // Serialize with a bindings edit that may already be resolving the old key.
+    let _writer = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::make_mut(&mut snapshot).resolve_flight();
+    CONFIG_REV.fetch_add(1, Release);
+}
+
 fn store() -> Option<&'static LiveStore> {
-    static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
         .get_or_init(|| {
             if std::env::var("LARP_MNK")
@@ -3646,7 +3668,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     match message {
         wm::WM_KEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if !is_repeat && !MENU_OPEN.load(Relaxed) {
+            if !is_repeat && !MENU_OPEN.load(Relaxed) && !super::is_perf_key(wparam as u8) {
                 match wparam {
                     0x74 /* VK_F5 */ => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
@@ -6211,6 +6233,21 @@ mod tests {
         let saved = upsert_ini_key(&saved, gear.key, gear.aliases, "G");
         assert!(!saved.contains("LandingGear = P"));
         assert_eq!(parse_bindings(&saved, true).unwrap().flight.gear, b'G');
+    }
+
+    #[test]
+    fn live_panel_key_releases_and_reclaims_aircraft_bindings() {
+        if !super::super::isolated_hotkeys() { return }
+        let path = std::env::var_os("LARP_MNK_BINDINGS").unwrap();
+        let text = "MoveUp = W\nAircraftPitchForward = F9, F12\nAircraftPitchBack = Num2\n";
+        std::fs::write(&path, text).unwrap();
+        let forward = || load_bindings().unwrap().flight.pitch[0].clone();
+        assert_eq!(forward(), [0x7b]);
+        super::super::set_perf_key(0x7b);
+        assert_eq!(forward(), [0x78]);
+        super::super::set_perf_key(0);
+        assert_eq!(forward(), [0x78, 0x7b]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     }
 
     #[test]

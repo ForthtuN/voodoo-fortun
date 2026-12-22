@@ -1646,6 +1646,20 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
 const READ_RECORD_YIELD: u32 = 64;
 const READ_RECORD_SPINS: u32 = 128;
 
+fn read_yield_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+// Four chances for a preempted writer to run before the wakeable 1 ms
+// wait. Only consult the cached switch on a contested read.
+#[inline]
+fn yield_on_retry(spins: u32) -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        read_yield_enabled(std::env::var("LARP_DESC_READ_YIELD").ok().as_deref())
+    });
+    (READ_RECORD_YIELD..READ_RECORD_SPINS).contains(&spins) && spins.is_multiple_of(16) && *ENABLED
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1686,7 +1700,7 @@ fn read_striped<W>(handle: u64, mut read: impl FnMut() -> W) -> W {
         {
             again = true;
         }
-        if spins == READ_RECORD_YIELD {
+        if yield_on_retry(spins) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
@@ -3524,6 +3538,15 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn descriptor_read_yield_defaults_on_and_zero_disables_it() {
+        for value in [None, Some(""), Some("1"), Some("other")] {
+            assert!(read_yield_enabled(value));
+        }
+        assert!(!read_yield_enabled(Some("0")));
+        assert!(!read_yield_enabled(Some(" 0 ")));
     }
 
     #[test]

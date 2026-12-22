@@ -1635,6 +1635,10 @@ mod tests {
         (image, site)
     }
 
+    // Both tests reach the disabled-rain callsite. Its interest cache is
+    // process-wide even though the counting subscriber is thread-local.
+    static DISABLED_RAIN_TRACE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn disabled_wet_weather_logs_once_only_for_missing_free_roam_rain() {
         use std::sync::Arc;
@@ -1665,6 +1669,7 @@ mod tests {
             fn exit(&self, _: &span::Id) {}
         }
 
+        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let count = Arc::new(AtomicUsize::new(0));
         let _guard = tracing::subscriber::set_default(CountInfo(count.clone()));
         let (_image, site) = weather_site();
@@ -1703,6 +1708,7 @@ mod tests {
 
     #[test]
     fn weather_ticks_probe_only_on_warmup_and_root_changes() {
+        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();
         let replacement = World::new();
         let table = world.init().table;

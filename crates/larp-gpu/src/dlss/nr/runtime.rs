@@ -27,6 +27,8 @@ const UNVERIFIED: &str = "Cannot verify all local copies of nvngx_dlssnr.dll";
 const BAD_HASH: &str = "Invalid openNR DLL. Reinstall via Get Runtimes";
 pub(super) const UPDATE: &str = "Update the NVIDIA driver to 610.88 or newer";
 pub(super) const OUT_OF_DATE: u32 = 0xBAD0_000C;
+// The Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
+// direct mode on drivers without Feature 18 support can hang the GPU.
 const MIN_DRIVER: u32 = 61088;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,25 +369,6 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     Ok(Compatibility { copy, path })
 }
 
-// NvAPI_SYS_GetDriverAndBranchVersion (nvapi_interface.h). The minimum
-// follows the Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
-// direct mode on drivers without Feature 18 support can hang the GPU.
-fn driver_version() -> Option<u32> {
-    let query = crate::reflex::interface().ok()?;
-    // SAFETY: NvAPI's initialized query interface, no reference taken.
-    let ptr = unsafe { query(0x2926_AAAD) };
-    if ptr.is_null() {
-        return None;
-    }
-    let mut version = 0;
-    let mut branch = [0u8; 64];
-    // SAFETY: NvU32* and NvAPI_ShortString outputs of this query.
-    let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
-    // SAFETY: both outputs have the sizes declared by NVAPI.
-    let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
-    (status == 0 && version != 0).then_some(version)
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 struct Capabilities {
     available: Option<i32>,
@@ -604,7 +587,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
             }))
         },
     )?;
-    let driver = driver_version();
+    let driver = crate::dlss::driver_version();
     if driver.is_some_and(|v| v < MIN_DRIVER) {
         return Err(UPDATE);
     }

@@ -30,8 +30,7 @@ pub(crate) enum Action {
 }
 
 const MAX_PROFILE_BYTES: u64 = 256 * 1024;
-const TRIGGER_STRENGTHS: &[&str] = &["strong", "medium", "weak", "off"];
-const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "amber", "magenta", "white"];
+use config::{LIGHTBAR_MODES, TRIGGER_STRENGTHS};
 
 #[derive(Serialize)]
 struct ProfileFile {

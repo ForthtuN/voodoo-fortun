@@ -58,16 +58,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if def.is_default_value(value) {
         return Some(DEFAULT);
     }
-    def.choices
-        .iter()
-        .find(|choice| choice.text.eq_ignore_ascii_case(value))
-        .or_else(|| {
-            let number = value.parse::<f64>().ok()?;
-            def.choices
-                .iter()
-                .find(|choice| (choice.value - number).abs() < 1e-4)
-        })
-        .map(|choice| choice.text)
+    def.choice_index(value).map(|i| def.choices[i].text)
 }
 
 pub(crate) fn parse(text: &str) -> Values {
@@ -502,6 +493,26 @@ mod tests {
             fs::read_to_string(path).unwrap(),
             "frame_rate = 40\nmotion_blur = off ; F10\n"
         );
+    }
+
+    #[test]
+    fn panel_key_shares_the_runtime_choices_and_reserves_f10() {
+        let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
+        assert_eq!(def.default_detail, Some("f9"));
+        assert!(!def.launch_only && !def.advanced);
+        assert_eq!(def.choices.len(), 20);
+        for choice in def.choices {
+            let changes = Values::from([("panel_key".into(), choice.into())]);
+            let saved = rewrite("", &changes).unwrap();
+            assert!(saved.contains("[picture]"));
+            assert_eq!(parse(&saved), changes);
+        }
+        assert_eq!(parse("panel_key = PgUp")["panel_key"], "pageup");
+        assert_eq!(parse("panel_key = Disabled")["panel_key"], "off");
+        for invalid in ["f10", "F10", "121"] {
+            assert!(parse(&format!("panel_key = {invalid}")).is_empty());
+            assert!(rewrite("", &Values::from([("panel_key".into(), invalid.into())])).is_err());
+        }
     }
 
     #[test]

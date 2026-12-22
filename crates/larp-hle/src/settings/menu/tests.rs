@@ -967,6 +967,45 @@ fn choosing_xess_frame_generation_waits_for_the_next_start() {
 }
 
 #[test]
+fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
+    if !isolated(&[]) { return }
+    use crate::modules::gameinput::is_perf_key;
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-panel-key-{}.ini", std::process::id()));
+    let text = "[picture]\n; keep\npanel_key = default\n";
+    std::fs::write(&s.path, text).unwrap();
+    assert!(file::default_text().contains("panel_key = default\n"));
+    select(&mut s, Tab::Display, Item::Option("panel_key"));
+    let now = Instant::now();
+    assert!(is_perf_key(0x78));
+    for (step, saved, vk) in [(2, "f12", 0x7b), (20, "off", 0)] {
+        assert!(act(&mut s, Action::Step(step), now));
+        assert!(!is_perf_key(0x78));
+        assert_eq!(is_perf_key(0x7b), vk == 0x7b);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+        assert!(act(&mut s, Action::Release, now));
+        let changed = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(changed, text.replace("default", saved));
+        let opts = crate::settings::options(&s.path, &file::File::parse(&changed));
+        assert_eq!(opts.iter().find(|o| o.def.key == "panel_key").unwrap().written(), Some(vk as f64));
+        assert!(act(&mut s, Action::Reset, now));
+        assert!(is_perf_key(0x78));
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+        assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn f10_cannot_be_overridden_by_a_panel_key_in_the_environment() {
+    if !isolated(&[("LARP_PANEL_KEY", "F10")]) { return }
+    let opts = crate::settings::options(std::path::Path::new(""), &file::File::parse("panel_key = f12"));
+    let opt = opts.iter().find(|o| o.def.key == "panel_key").unwrap();
+    assert!(opt.env.is_none());
+    assert_eq!(opt.written(), Some(0x7B as f64));
+}
+
+#[test]
 fn panel_edits_preview_before_save_round_trip_and_reset() {
     if !isolated(&[]) { return }
     use overlay::PanelPosition::*;
@@ -1014,13 +1053,13 @@ fn panel_edits_preview_before_save_round_trip_and_reset() {
 #[test]
 fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
     if !isolated(&[
-        ("LARP_PANEL_POSITION", "BOTTOM-LEFT"), ("LARP_MENU_SCALE", "0.85"), ("LARP_OVERLAY_OPACITY", "55%"),
+        ("LARP_PANEL_KEY", "PgDn"), ("LARP_PANEL_POSITION", "BOTTOM-LEFT"), ("LARP_MENU_SCALE", "0.85"), ("LARP_OVERLAY_OPACITY", "55%"),
     ]) { return }
     let mut s = open_menu();
-    let text = "[picture]\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
+    let text = "[picture]\npanel_key = f12\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
     s.file = file::File::parse(text);
     s.opts = crate::settings::options(&s.path, &s.file);
-    for (key, label) in [("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
+    for (key, label) in [("panel_key", "Page Down"), ("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
         let opt = option(&s, key).unwrap();
         crate::settings::ours(opt.def, opt.written());
         select(&mut s, Tab::Display, Item::Option(key));
@@ -1030,6 +1069,7 @@ fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
         assert!(!act(&mut s, Action::Reset, Instant::now()));
         assert!(!act(&mut s, Action::Step(1), Instant::now()));
     }
+    assert!(crate::modules::gameinput::is_perf_key(0x22));
     assert_eq!(overlay::panel_position(), overlay::PanelPosition::BottomLeft);
     assert_eq!(overlay::menu_scale(), 85);
     assert_eq!(overlay::overlay_opacity(), 55);

@@ -807,6 +807,23 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// NvAPI_SYS_GetDriverAndBranchVersion, in hundredths (580.00 = 58000).
+pub(crate) fn driver_version() -> Option<u32> {
+    let query = crate::reflex::interface().ok()?;
+    // SAFETY: NvAPI's initialized query interface, no reference taken.
+    let ptr = unsafe { query(0x2926_AAAD) };
+    if ptr.is_null() {
+        return None;
+    }
+    let mut version = 0;
+    let mut branch = [0u8; 64];
+    // SAFETY: NvU32* and NvAPI_ShortString outputs of this query.
+    let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
+    // SAFETY: both outputs have the sizes declared by NVAPI.
+    let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
+    (status == 0 && version != 0).then_some(version)
+}
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {

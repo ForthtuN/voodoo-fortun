@@ -1734,6 +1734,56 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+const COPY_FOOTPRINT: u32 = 1;
+const MAX_HAIR_SNAPSHOT_BYTES: u64 = 16 << 20;
+
+/// Result of attempting a recording-thread snapshot for a hair colour table copy.
+pub(super) enum HairSnapshot {
+    /// Not a CPU-backed footprint copy to a known hair colour table.
+    NotApplicable,
+    /// Source bytes captured immediately on the recording thread.
+    Captured(Box<[u8]>),
+    /// A known hair table copy could not be snapshotted safely; do not fall
+    /// back to a racy deferred read of live title memory.
+    Unavailable,
+}
+
+fn snapshot_hair_bytes(data: *const u8, bytes: u64) -> HairSnapshot {
+    let Some(len) = usize::try_from(bytes).ok().filter(|&n| n > 0 && bytes <= MAX_HAIR_SNAPSHOT_BYTES) else {
+        tracing::warn!(bytes, "hair tables: skipping snapshot for invalid or oversized footprint");
+        return HairSnapshot::Unavailable;
+    };
+    let mut snapshot = Vec::new();
+    if snapshot.try_reserve_exact(len).is_err() {
+        tracing::warn!(bytes, "hair tables: out of memory snapshotting hair colour upload; skipping deferred fallback");
+        return HairSnapshot::Unavailable;
+    }
+    snapshot.resize(len, 0);
+    crate::host::fill_at_recording(snapshot.as_mut_ptr(), data, len);
+    HairSnapshot::Captured(snapshot.into_boxed_slice())
+}
+
+/// Snapshot a hair colour table's CPU footprint immediately on the recording
+/// thread so deferred thin-list translation still sees the recorded bytes even
+/// if the title reuses the source buffer before translation or submission.
+pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) -> HairSnapshot {
+    if src.kind != COPY_FOOTPRINT
+        || !crate::hairtables::read_at_recording(dst.kind == COPY_FOOTPRINT, dst.resource as usize)
+    {
+        return HairSnapshot::NotApplicable;
+    }
+    let Some(bytes) = src.footprint.bytes() else {
+        return HairSnapshot::Unavailable;
+    };
+    let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+        return HairSnapshot::NotApplicable;
+    };
+    if usize::try_from(bytes).is_ok_and(|len| crate::regions::owned(data as usize, len)) {
+        return HairSnapshot::NotApplicable;
+    }
+    snapshot_hair_bytes(data, bytes)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1746,10 +1796,24 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    copy_texture_region_snapshot(this, dst, x, y, z, src, source_box, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_texture_region_snapshot(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+    snapshot: Option<&[u8]>,
+) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
-    const FOOTPRINT: u32 = 1;
+    const FOOTPRINT: u32 = COPY_FOOTPRINT;
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(list), Some(&dst), Some(&src)) = (recording_host(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
@@ -1815,7 +1879,19 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if let Some(captured) = snapshot {
+                if captured.len() != bytes as usize {
+                    return;
+                }
+                // SAFETY: `staging` is a live upload allocation of `bytes` bytes
+                // owned by `list`, disjoint from the recording-thread snapshot.
+                unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };
+            } else if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                // The title may reuse the source for next frame's rows before submission.
+                list.fill_now(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();

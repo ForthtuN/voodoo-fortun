@@ -93,6 +93,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod host;
 mod indirect;
@@ -100,6 +101,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod outputrate;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;

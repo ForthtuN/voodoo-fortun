@@ -3198,6 +3198,123 @@ fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSo
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FedCbvCopy {
+    GpuWritten,
+    FrameSnapshot,
+    TransientFill,
+}
+
+fn fed_cbv_copy(cards_own: bool, source: impl FnOnce() -> PromotedSource, execute_read: impl FnOnce() -> bool) -> FedCbvCopy {
+    if cards_own || source() != PromotedSource::Cpu {
+        FedCbvCopy::GpuWritten
+    } else if execute_read() {
+        FedCbvCopy::TransientFill
+    } else {
+        FedCbvCopy::FrameSnapshot
+    }
+}
+
+// Called in the isolated WARP process, where the frame ranges are private.
+#[cfg(all(test, windows))]
+pub(crate) fn check_fed_cbv_epochs(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    use FedCbvCopy::{FrameSnapshot, GpuWritten};
+    let (address, len) = (0x10001, 256);
+    crate::heapfeed::cards_own(&[(0x10180, 0x10200)]);
+    let owned = crate::heapfeed::touches_cards_own(address, len);
+    assert!(!owned);
+    let route = || fed_cbv_copy(owned, || promoted_mirror_source(list, address, len), || false);
+    let mut state = State::default();
+    let mut steady = true;
+    let mut misses = 0;
+    let range = (address, len as u32);
+    let mut gpu = None;
+    for _ in 0..2 {
+        list.bump_indirect_epoch();
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), 0);
+        assert_eq!(route(), FrameSnapshot);
+        let slot = state.fed_cbv_snapshot(range, route(), &mut steady, || panic!(), || {
+            misses += 1;
+            list.prelude_card_snapshot(shadow, address, len, len)
+        }, || panic!()).unwrap();
+        assert_eq!(*gpu.get_or_insert(slot), slot);
+    }
+    assert_eq!(misses, 2);
+    shadow.gpu_writes(list, address + len, 1);
+    assert_eq!(route(), FrameSnapshot);
+    shadow.gpu_writes(list, address + len - 1, 1);
+    assert!(list.defers_gpu_write(address as usize, len as usize));
+    assert_eq!(route(), GpuWritten);
+    // Even a same-epoch cache hit must yield to the inline copy.
+    let inline = state.fed_cbv_snapshot(range, route(), &mut steady, || list.card_constants(shadow, address, len),
+        || panic!(), || panic!()).unwrap();
+    assert_ne!(Some(inline), gpu);
+    assert!(!steady);
+}
+
+// Publish a real fed heap only in the isolated WARP child. The feed retains
+// its source address for the rest of the process.
+#[cfg(all(test, windows))]
+pub(crate) fn check_fed_cbv_scaling(list: &HostList) {
+    use crate::host::{inline_card_barriers, inline_card_copies};
+
+    static HEAP: [u8; 65 * 256] = [0x5a; 65 * 256];
+    let base = HEAP.as_ptr() as usize;
+    let mut shadow = crate::shadow::Shadow::fed_for_test(base as u64, HEAP.len() as u64);
+    crate::heapfeed::cards_own(&[(base + 64 * 256 + 4, base + HEAP.len())]);
+    assert!(crate::heapfeed::fill(&mut shadow));
+
+    let mut state = State::default();
+    state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), 0);
+    let mut bind = |address: usize| {
+        let input = ResolvedInput { decoded: Some(DecodedRecord::Constant(address as u64, 256)), bytes: None };
+        let mut steady = true;
+        let gpu = state.promoted_cbv_gpu_tracked(list, false, 0, 0, Some(input), &mut steady).unwrap();
+        assert_ne!(gpu, 0);
+        assert!(gpu.is_multiple_of(256));
+        steady
+    };
+
+    let copies_before = inline_card_copies();
+    let barriers_before = inline_card_barriers();
+    // Each view starts four bytes past a CBV boundary. No cache hits.
+    for i in 0..64 {
+        assert!(bind(base + 4 + i * 256));
+    }
+    assert_eq!(inline_card_copies() - copies_before, 0);
+    assert_eq!(inline_card_barriers() - barriers_before, 0);
+
+    // A same-list producer must bypass the last cached frame snapshot.
+    let last = base + 4 + 63 * 256;
+    list.note_gpu_write(last, 256);
+    assert!(!bind(last));
+    assert_eq!(inline_card_copies() - copies_before, 1);
+    assert_eq!(inline_card_barriers() - barriers_before, 2);
+}
+
+/// A root CBV has no descriptor bound. Recycled upload bytes after the
+/// payload must read as zero, including any part missing from a short block.
+fn cbv_scratch(list: &HostList, len: u64, copy_len: u64) -> Option<(u64, *mut u8)> {
+    let need = len.next_multiple_of(256);
+    let (_, _, gpu, to) = list.scratch_view(need)?;
+    // SAFETY: scratch_view reserved the full aligned range until list reset.
+    unsafe { zero_cbv_tail(to, copy_len as usize, need as usize) };
+    Some((gpu, to))
+}
+
+/// SAFETY: `to` must be writable for `need` bytes.
+unsafe fn zero_cbv_tail(to: *mut u8, copy_len: usize, need: usize) {
+    assert!(copy_len <= need);
+    if copy_len < need {
+        // SAFETY: the tail lies within the caller's allocation.
+        unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need - copy_len) };
+    }
+}
+
+fn cbv_upload_fits(gpu: u64, block_left: u64, len: u64) -> bool {
+    gpu.is_multiple_of(256) && block_left >= len.next_multiple_of(256)
+}
+
 #[test]
 fn descriptor_tails_are_disjoint_and_heap_local() {
     let mut slots = SingleSlots { heap: 7, remaining: 20..28 };
@@ -8314,6 +8431,19 @@ impl State {
         ready
     }
 
+    /// Remember the two colour textures bound by the hair resolve.
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -10240,6 +10370,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.indirect.hair_resolve {
+            self.note_hair_tables();
+        }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -11765,6 +11898,37 @@ impl State {
         None
     }
 
+    /// Recheck the source each epoch. An unchanged frame snapshot can
+    /// reuse its prelude slot across epochs.
+    /// A GPU writer must bypass even a same-epoch hit and prevent stage replay.
+    fn fed_cbv_snapshot(
+        &mut self,
+        range: (u64, u32),
+        copy: FedCbvCopy,
+        steady_out: &mut bool,
+        inline: impl FnOnce() -> Option<u64>,
+        prelude: impl FnOnce() -> Option<u64>,
+        transient: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if copy == FedCbvCopy::GpuWritten {
+            self.cbv_gpu_cache.remove(&range);
+            *steady_out = false;
+            return inline();
+        }
+        if let Some(gpu) = self.cached_cbv(range, CbvFill::Fed, || false) {
+            return Some(gpu);
+        }
+        let gpu = if copy == FedCbvCopy::FrameSnapshot {
+            // Never fall back to a submission-time deferred title read: frame
+            // heaps may already have been reused before execution.
+            prelude()?
+        } else {
+            transient()?
+        };
+        self.cache_cbv(range, gpu, None);
+        Some(gpu)
+    }
+
     /// Constant records can be promoted to CBVs or reinterpreted as SRVs.
     /// Only return None when a submission-time CPU fill is safe. Refresh
     /// orders a flight through a different copy before this copy's upload.
@@ -11835,38 +11999,50 @@ impl State {
             },
             None => return Ok(crate::shadow::zeros().unwrap_or(0)),
         };
+        if size > 65536 {
+            once!(address, size, "promoted constant buffer exceeds the 64 KiB root CBV limit");
+        }
         if address == 0 || size == 0 {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
         let range = (address, size);
         let len = u64::from(size);
-        // Use the fed heap directly when aligned. Only CPU-written ranges can
-        // use cached scratch when a copy is needed.
-        if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
-            hold_fed_once(&mut self.fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
+        if let Some(shadow) = crate::heapfeed::copy_holding(address, len) {
+            hold_fed_once(&mut self.fed_held, list, shadow, address, len, Who::TableCbv);
             let gpu = shadow.gpu(address);
-            let need = u64::from(size).next_multiple_of(256);
-            if gpu % 256 == 0 && shadow.room(address) >= need {
+            if gpu.is_multiple_of(256) && shadow.room(address) >= len.next_multiple_of(256) {
                 self.cbv_gpu_cache.remove(&range);
                 return Ok(gpu);
             }
-            if crate::heapfeed::touches_cards_own(address, len) {
-                self.cbv_gpu_cache.remove(&range);
-                *steady_out = false;
-                return Ok(list
-                    .card_constants(shadow, address, u64::from(size))
-                    .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0)));
-            }
-            // copy_holding, direct eligibility and card ownership were
-            // checked above, including the unknown pre-flip case.
-            if let Some(gpu) = self.cached_cbv(range, CbvFill::Fed, || !list.defers_gpu_write(address as usize, size as usize)) {
+            // Frame heaps may already have been reused by submission. Only
+            // the transient pool can still be filled from title memory.
+            let copy = fed_cbv_copy(
+                crate::heapfeed::touches_cards_own(address, len),
+                || promoted_mirror_source(list, address, len),
+                || crate::regions::in_execute_read(address as usize, size as usize),
+            );
+            if let Some(gpu) = self.fed_cbv_snapshot(
+                range,
+                copy,
+                steady_out,
+                || {
+                    if len.is_multiple_of(256) || len > 0x1_0000 {
+                        list.card_constants(shadow, address, len)
+                    } else {
+                        list.card_srv_padded(shadow, address, len, len.next_multiple_of(256))
+                    }
+                },
+                || list.prelude_card_snapshot(shadow, address, len, len.next_multiple_of(256)),
+                || {
+                    let (gpu, to) = cbv_scratch(list, len, len)?;
+                    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                    Some(gpu)
+                },
+            ) {
                 return Ok(gpu);
             }
-            if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
-                let disposition = list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-                let cpu = self.cbv_fill_range(range) && !list.defers_gpu_write(address as usize, size as usize);
-                self.cache_cbv(range, sg, CbvFill::Fed.deferred(disposition, cpu));
-                return Ok(sg);
+            if copy == FedCbvCopy::FrameSnapshot {
+                once!(address, size, "fed frame-heap CBV snapshot unavailable; binding zeros instead of deferred read");
             }
             // A full-length promoted SRV also reaches this CBV path.
             PromotedNull::Missed.mark(steady_out);
@@ -11882,13 +12058,25 @@ impl State {
         }) {
             return Ok(gpu);
         }
-        // Upload block handed out by this list (if 256-byte aligned).
-        if !self.upload_blocks.is_empty()
-            && let Some((_, gpu)) = self.upload_view(list, address)
-            && gpu % 256 == 0
-        {
-            self.cache_cbv(range, gpu, None);
-            return Ok(gpu);
+        // A short block cannot supply the entire aligned root view. Limit
+        // the CPU read to the block as well as padding the destination.
+        if self.in_upload_block(address) {
+            let Some((_, gpu, block_left)) = self.upload_view_left(list, address) else {
+                PromotedNull::Missed.mark(steady_out);
+                return Ok(crate::shadow::zeros().unwrap_or(0));
+            };
+            if cbv_upload_fits(gpu, block_left, len) {
+                self.cache_cbv(range, gpu, None);
+                return Ok(gpu);
+            }
+            let copy_len = block_left.min(len);
+            if let Some((sg, to)) = cbv_scratch(list, len, copy_len) {
+                list.defer_fill(to, address as *const u8, copy_len as usize, crate::host::StepFrom::FillUpload);
+                self.cache_cbv(range, sg, None);
+                return Ok(sg);
+            }
+            PromotedNull::Missed.mark(steady_out);
+            return Ok(crate::shadow::zeros().unwrap_or(0));
         }
         let (source, shadow) = self.constant_source(list, address, len)?;
         if let Some(shadow) = shadow {
@@ -11899,7 +12087,7 @@ impl State {
             }
             if shadow.pieces_buffer()
                 && let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants)
-                && let Some((_, _, sg, to)) = list.scratch_view(u64::from(size))
+                && let Some((sg, to)) = cbv_scratch(list, len, len)
             {
                 // SAFETY: `size` bytes of list scratch held until reset.
                 let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
@@ -11914,7 +12102,7 @@ impl State {
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
-        if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
+        if let Some((sg, to)) = cbv_scratch(list, len, len) {
             let disposition = list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
             let cpu = source == PromotedSource::Cpu && !crate::heapfeed::holds(address, len) && self.cbv_fill_range(range);
             self.cache_cbv(range, sg, CbvFill::Title.deferred(disposition, cpu));
@@ -15538,6 +15726,9 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && p.indirect.hair_resolve {
+            self.note_hair_tables();
+        }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
@@ -16596,16 +16787,16 @@ fn readable(
             ResourceType::Cbv => Who::TableCbv,
             _ => Who::TableOther,
         };
-        // Shaders' writes through it stay in the buffer, with nothing to
-        // declare: the fed heap. Through any other copy they are declared at
-        // every use.
+        // Fed UAVs need a range note only on their first writable bind.
+        // A read-only use must leave that first write visible to the list.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
-                (false, false) => Some(Steady::Held { writes: shadow.writes_stay() }),
+                (false, false) if kind == ResourceType::Uav && !STORES.get() => None,
+                (false, false) => Some(Steady::Held { writes: kind == ResourceType::Uav }),
             };
             #[cfg(feature = "diagnostics")]
             {
@@ -18655,6 +18846,104 @@ mod tests {
         assert_eq!(promoted_source(0x1000, 16, false, writes), PromotedSource::Cpu); // only the zero padding overlaps
         assert_eq!(promoted_source(0x1020, 4, false, writes), PromotedSource::Cpu);
         assert_eq!(promoted_source(0x101c, 8, true, writes), PromotedSource::Card);
+    }
+
+    #[test]
+    fn unaligned_fed_cbvs_only_fill_transient_cpu_ranges() {
+        use FedCbvCopy::*;
+        let route = |owned, same_list, flight, transient| {
+            fed_cbv_copy(
+                owned,
+                || promoted_source(0x1010, 32, same_list, |from, to| {
+                    assert_eq!((from, to), (0x1010, 0x1030));
+                    flight
+                }),
+                || transient,
+            )
+        };
+        for transient in [true, false] {
+            assert_eq!(route(true, false, false, transient), GpuWritten);
+            assert_eq!(route(false, true, false, transient), GpuWritten);
+            assert_eq!(route(false, false, true, transient), GpuWritten);
+        }
+        assert_eq!(route(false, false, false, false), FrameSnapshot);
+        assert_eq!(route(false, false, false, true), TransientFill);
+    }
+
+    #[test]
+    fn fed_cbv_card_snapshots_reuse_only_within_an_unwritten_epoch() {
+        use FedCbvCopy::*;
+        let mut state = State::default();
+        state.flags.cbv_scratch_reuse = true;
+        let range = (0x1010, 32);
+        let mut steady = true;
+        let mut copies = 0;
+        let mut card = || {
+            copies += 1;
+            Some(copies * 256)
+        };
+        state.prepare_cbv_cache((12, 4), 8, 2);
+        for _ in 0..2 {
+            assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, || panic!(), &mut card, || panic!()), Some(256));
+        }
+        assert_eq!(state.cbv_gpu_cache[&range].fill, None);
+        state.prepare_cbv_cache((12, 4), 9, 2);
+        assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, || panic!(), &mut card, || panic!()), Some(512));
+        assert!(steady);
+        for expected in [768, 1024] {
+            assert_eq!(state.fed_cbv_snapshot(range, GpuWritten, &mut steady, &mut card, || panic!(), || panic!()), Some(expected));
+            assert!(!steady);
+            assert!(state.cbv_gpu_cache.is_empty());
+        }
+        assert_eq!(state.fed_cbv_snapshot(range, TransientFill, &mut steady, || panic!(), || panic!(), || Some(1280)), Some(1280));
+        state.clear();
+        assert!(state.cbv_gpu_cache.is_empty());
+    }
+
+    #[test]
+    fn fed_frame_snapshot_never_falls_back_to_deferred_transient_read() {
+        let mut state = State::default();
+        state.flags.cbv_scratch_reuse = true;
+        state.prepare_cbv_cache((12, 4), 8, 2);
+        let range = (0x2010, 64);
+        let mut steady = true;
+        let mut transient_called = false;
+        let got = state.fed_cbv_snapshot(
+            range,
+            FedCbvCopy::FrameSnapshot,
+            &mut steady,
+            || panic!("failed frame snapshot must not retry inline"),
+            || None,
+            || {
+                transient_called = true;
+                Some(256)
+            },
+        );
+        assert_eq!(got, None);
+        assert!(!transient_called, "FrameSnapshot must never schedule a deferred title read");
+        assert!(state.cbv_gpu_cache.is_empty());
+    }
+
+    #[test]
+    fn promoted_cbv_scratch_zeroes_only_the_aligned_tail() {
+        for (len, copied) in [(16usize, 16), (255, 255), (256, 256), (257, 257), (384, 32), (512, 512)] {
+            let mut dirty = [0xa5; 513];
+            let need = len.next_multiple_of(256);
+            // SAFETY: each rounded allocation fits, with a guard byte after it.
+            unsafe { zero_cbv_tail(dirty.as_mut_ptr(), copied, need) };
+            assert!(dirty[..copied].iter().all(|&b| b == 0xa5));
+            assert!(dirty[copied..need].iter().all(|&b| b == 0));
+            assert!(dirty[need..].iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn promoted_cbv_upload_requires_the_whole_aligned_view() {
+        assert!(!cbv_upload_fits(0x1000, 255, 256));
+        assert!(!cbv_upload_fits(0x1000, 257, 257));
+        assert!(!cbv_upload_fits(0x1000, 511, 257));
+        assert!(cbv_upload_fits(0x1000, 512, 257));
+        assert!(!cbv_upload_fits(0x1010, 512, 257));
     }
 
     #[test]

@@ -3035,6 +3035,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -4149,6 +4150,25 @@ pub(crate) mod placed_unmap_tests {
     }
 
     #[test]
+    fn hairtables_forget_on_final_texture_release() {
+        if crate::descriptor::stage::run_isolated(
+            "resource::placed_unmap_tests::hairtables_forget_on_final_texture_release",
+        ) {
+            return;
+        }
+        let memory = Box::new([0u8; 256]);
+        let owner = anchor(memory.as_ptr() as u64);
+        let id = owner.get() as usize;
+        let pin = held_texture(id).unwrap();
+        crate::hairtables::note_with(|| [Some(crate::descriptor::View::Shader(id, None)), None]);
+        drop(owner);
+        assert!(crate::hairtables::read_at_recording(false, id));
+        drop(pin);
+        assert!(held_texture(id).is_none());
+        assert!(!crate::hairtables::read_at_recording(false, id));
+    }
+
+    #[test]
     fn last_anchor_detaches_views_and_tick_reaps_after_copy_release() {
         if crate::descriptor::stage::run_isolated_with(
             "resource::placed_unmap_tests::last_anchor_detaches_views_and_tick_reaps_after_copy_release",
@@ -4279,6 +4299,9 @@ pub(crate) mod placed_unmap_tests {
         assert!(identities.iter().all(|p| textures().objects.contains(p)));
         drop(serial);
         reap_evicted_held();
+        // Another test may have detached our batch and cleared EVICTED_PENDING.
+        // Wait for that reaper to finish dropping the snapshot before inspecting it.
+        let _serial = REAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let all = textures();
         for (&p, slot) in identities.iter().zip(memory.iter()) {
             // Another test can already have reused a freed object pointer.

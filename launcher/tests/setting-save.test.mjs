@@ -270,6 +270,7 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
     ['texture_detail', '1 level down', 'Half'], ['texture_detail', '2 levels down', 'Quarter'],
+    ['panel_key', 'f12', 'F12'], ['panel_key', 'pageup', 'Page Up'], ['panel_key', 'off', 'Off'],
     ['perf_alerts', 'always', 'Always'], ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
   ]) {
     const app = launcher(nvidia, {})

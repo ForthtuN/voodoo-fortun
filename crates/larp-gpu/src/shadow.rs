@@ -1517,6 +1517,14 @@ fn peek_batch(
     batches.front().cloned()
 }
 
+/// Keep the original frame-bound workers. Extra workers on hybrids must be
+/// free to run on the background processors that justified growing the pool.
+fn wide_worker_counts(cpus: crate::host::WorkerCpus) -> (usize, usize) {
+    let count = |logical: usize| (logical / 4).clamp(2, 6);
+    let bound = count(cpus.frame);
+    (bound, count(cpus.unbound))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1525,10 +1533,12 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
+        let (bound, n) = wide_worker_counts(crate::host::WorkerCpus::current());
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
+                if i < bound {
+                    crate::host::frame_thread();
+                }
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let batch = {
@@ -2946,6 +2956,11 @@ impl Shadow {
         Some(shadow)
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn fed_for_test(start: u64, len: u64) -> Arc<Self> {
+        Arc::new(Self::fed_copy(start, len).unwrap())
+    }
+
     /// The fed heap's bytes as the CPU maps them, when they are in card
     /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
     pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
@@ -3126,14 +3141,14 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
-        // The fed heap: what shaders write stays in its card buffer, and
-        // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        let len = len.min(self.left(address));
+        // Fed writes stay on the card. Later bindings still need to see
+        // this producer so they cannot snapshot its bytes before the list.
         if self.fed {
             list.hold_copy(self);
+            list.note_gpu_write(address as usize, len as usize);
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
@@ -8993,6 +9008,24 @@ mod wide_pool_tests {
     use crate::watch::PAGE;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn wide_hybrid_workers_expand_beyond_the_frame_mask() {
+        use crate::host::WorkerCpus;
+        for (frame, background, available, bound, total) in [
+            (8, 16, 24, 2, 6),
+            (8, 16, 12, 2, 3),
+            (12, 8, 20, 3, 5),
+            (16, 8, 24, 4, 6),
+            (8, 0, 8, 2, 2),
+            (12, 0, 12, 3, 3),
+            (16, 0, 16, 4, 4),
+            (8, 0, 16, 2, 2),
+        ] {
+            let cpus = WorkerCpus::new(frame, background, available);
+            assert_eq!(super::wide_worker_counts(cpus), (bound, total));
+        }
+    }
 
     #[test]
     fn wide_for_each_handles_empty_single_and_large_batches() {

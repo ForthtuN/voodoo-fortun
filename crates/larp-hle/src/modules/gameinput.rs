@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -386,16 +386,42 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
-fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+/// Virtual key for the performance overlay. Zero leaves every key to the game.
+static PERF_KEY: AtomicU8 = AtomicU8::new(0x78);
+
+pub(crate) fn is_perf_key(vk: u8) -> bool {
+    vk != 0 && vk == PERF_KEY.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_perf_key(vk: u8) {
+    larp_gpu::overlay::advisor::set_dismiss_overridden(vk == ALERT_KEY);
+    if PERF_KEY.swap(vk, Ordering::Relaxed) != vk {
+        mnk::refresh_flight_keys();
     }
-    keys.retain(|k| k.virtual_key != F9);
+}
+
+/// Track physical edges on the poll thread, even while disabled or capturing.
+/// A key held across a live change must be released before it can toggle.
+/// While F10 is open, keep Page Up / Page Down working as its tab keys.
+fn perf_key(mut keys: Vec<KeyState>, toggle: impl FnOnce()) -> Vec<KeyState> {
+    thread_local! {
+        static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = PERF_KEY.load(Ordering::Relaxed);
+    let was_held = HELD.with_borrow_mut(|held| {
+        let previous = held.contains(&key);
+        held.clear();
+        held.extend(keys.iter().map(|k| k.virtual_key));
+        previous
+    });
+    let menu_tab_key = mnk::menu_open() && matches!(key, 0x21 | 0x22);
+    if key != 0 && !mnk::capturing_rebind() && !menu_tab_key {
+        let before = keys.len();
+        keys.retain(|k| k.virtual_key != key);
+        if keys.len() != before && !was_held {
+            toggle();
+        }
+    }
     keys
 }
 
@@ -417,7 +443,8 @@ fn hotkeys_and_menu(
     back: crate::settings::BackPads,
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>, u32) {
-    let (pad, keys, menu_block) = menu_input(pad, perf_key(keys), back, chord);
+    let keys = perf_key(keys, larp_gpu::overlay::perf::toggle);
+    let (pad, keys, menu_block) = menu_input(pad, keys, back, chord);
     (pad, alert_key(keys), menu_block)
 }
 
@@ -437,8 +464,7 @@ fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 #[test]
 fn the_alert_key_is_the_one_the_alerts_name_and_no_other_hotkey() {
     assert_eq!(mnk::vk_name(ALERT_KEY), larp_gpu::overlay::advisor::DISMISS_KEY);
-    // F5 to F10 are VODKA's own (on-foot, cursor, first person, vehicle
-    // auto-center, performance panel, settings menu).
+    // The default overlay key and the fixed shortcuts do not conflict with F11.
     assert!(!(0x74..=0x79).contains(&ALERT_KEY));
     // With no alert shown the title keeps the key.
     let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
@@ -447,19 +473,17 @@ fn the_alert_key_is_the_one_the_alerts_name_and_no_other_hotkey() {
     assert_eq!(alert_key(Vec::new()).len(), 0);
 }
 
-#[test]
-fn alert_key_waits_for_the_settings_menu() {
-    use larp_gpu::overlay::advisor;
-
-    // The settings, the menu and the advisor are process-wide: a child of
-    // its own.
-    const CHILD: &str = "LARP_TEST_ALERT_KEY_MENU";
+// Settings, bindings and hotkeys are process-wide.
+#[cfg(test)]
+fn isolated_hotkeys() -> bool {
+    const CHILD: &str = "LARP_TEST_HOTKEYS";
     if std::env::var(CHILD).is_err() {
-        let path = std::env::temp_dir().join(format!("larp-alert-bindings-{}.ini", std::process::id()));
+        let path = std::env::temp_dir().join(format!("larp-bindings-{}-{:?}.ini", std::process::id(), std::thread::current().id()));
         std::fs::File::create_new(&path).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, "1")
+            .env_remove("LARP_PANEL_KEY")
             .env("LARP_MNK", "1")
             .env("LARP_MNK_BINDINGS", &path)
             .output();
@@ -471,9 +495,60 @@ fn alert_key_waits_for_the_settings_menu() {
             "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return false;
     }
-    // `always`: every press the advisor hears hides or shows its bar.
+    true
+}
+
+#[test]
+fn performance_key_loads_from_picture_and_falls_back_to_f9() {
+    if !isolated_hotkeys() { return }
+    let path = std::env::temp_dir().join(format!("larp-panel-boot-{}.ini", std::process::id()));
+    for (value, key) in [("F12", 0x7b), ("disabled", 0), ("f10", 0x78), ("PgUp", 0x21), ("default", 0x78)] {
+        std::fs::write(&path, format!("[picture]\npanel_key = {value}\n")).unwrap();
+        crate::settings::load(path.clone());
+        assert_eq!(PERF_KEY.load(Ordering::Relaxed), key, "{value}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn performance_key_tracks_edges_across_live_changes_and_capture() {
+    if !isolated_hotkeys() { return }
+    let poll = |keys: &[u8]| {
+        let mut toggled = false;
+        let keys = keys.iter().map(|&virtual_key| KeyState { virtual_key, ..Default::default() }).collect();
+        let left = perf_key(keys, || toggled = true);
+        (toggled, left.into_iter().map(|k| k.virtual_key).collect::<Vec<_>>())
+    };
+    let (f9, f10, f12) = (0x78, 0x79, 0x7b);
+    assert_eq!(poll(&[f9, f10]), (true, vec![f10]));
+    assert_eq!(poll(&[f9, f12]), (false, vec![f12]));
+    set_perf_key(f12);
+    assert_eq!(poll(&[f9, f12]), (false, vec![f9]));
+    assert_eq!(poll(&[f9]), (false, vec![f9]));
+    assert_eq!(poll(&[f9, f12]), (true, vec![f9]));
+    set_perf_key(0);
+    assert_eq!(poll(&[f9, f12]), (false, vec![f9, f12]));
+    poll(&[]);
+    assert_eq!(poll(&[f9]), (false, vec![f9]));
+    set_perf_key(f9);
+    assert_eq!(poll(&[f9]), (false, vec![]));
+    poll(&[]);
+    mnk::set_capturing_rebind(true);
+    assert_eq!(poll(&[f9]), (false, vec![f9]));
+    mnk::set_capturing_rebind(false);
+    assert_eq!(poll(&[f9]), (false, vec![]));
+    poll(&[]);
+    assert_eq!(poll(&[f9]), (true, vec![]));
+}
+
+#[test]
+fn alert_key_waits_for_the_settings_menu() {
+    use larp_gpu::overlay::advisor;
+
+    if !isolated_hotkeys() { return }
+    // Every press the advisor hears hides or shows its bar in Always mode.
     let path = std::env::temp_dir().join(format!("larp-alert-key-{}.ini", std::process::id()));
     std::fs::write(&path, "[picture]\nperf_alerts = always\n").unwrap();
     crate::settings::load(path.clone());
@@ -489,14 +564,23 @@ fn alert_key_waits_for_the_settings_menu() {
         poll(&[]);
         left
     };
-    // F10 open: F11 is the menu's (its key rebinding hears it), never
-    // the advisor's or the title's.
+    // F10 open: the menu hears F11 before the advisor or the title.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Key bindings, then move to the first binding and press Enter.
     let downs = std::iter::repeat_n(0x28, crate::settings::first_binding_row());
     for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
+    // Capture refuses the active overlay key so players cannot create a dead
+    // M&K binding, leaving the existing key intact.
+    let before_binding = mnk::format_binding(mnk::CONTROLS[0].key);
+    assert!(mnk::capturing_rebind());
+    assert!(press(&[0x78]).is_empty());
+    assert!(!mnk::capturing_rebind());
+    assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), before_binding);
+    // Start capture again, then verify Alt+Enter fullscreen leaves capture listening for F11.
+    assert!(press(&[0x0d]).is_empty());
+    assert!(mnk::capturing_rebind());
     // Fullscreen must leave the rebind listening for F11 even if Alt lifts first.
     assert!(poll(&[0xA4]).is_empty());
     assert!(poll(&[0xA4, 0x0D]).is_empty());
@@ -504,8 +588,18 @@ fn alert_key_waits_for_the_settings_menu() {
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
     assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), advisor::DISMISS_KEY);
     assert_eq!(advisor::status(), "");
-    // F10 closed: the advisor takes it.
+    // While F10 is open, Page Up / Page Down stay available to F10 even if set as overlay key.
+    set_perf_key(0x22);
+    let mut toggled = false;
+    let kept = perf_key(vec![key(0x22)], || toggled = true);
+    assert!(!toggled && kept.len() == 1 && kept[0].virtual_key == 0x22);
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
+    // The overlay takes F11 before the advisor, and gives F9 back immediately.
+    set_perf_key(ALERT_KEY);
+    assert_eq!(press(&[ALERT_KEY, 0x78]), [0x78]);
+    assert_eq!(advisor::status(), "");
+    set_perf_key(0);
+    assert_eq!(press(&[0x78]), [0x78]);
     assert_eq!(press(&[ALERT_KEY, b'W']), [b'W']);
     assert!(advisor::status().contains("hidden"), "{}", advisor::status());
     std::fs::remove_file(path).unwrap();
@@ -519,7 +613,7 @@ fn alert_key_waits_for_the_settings_menu() {
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x75, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let taken = [!is_perf_key(KEYS[0]), !is_perf_key(KEYS[1]) && larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;

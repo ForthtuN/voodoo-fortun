@@ -101,7 +101,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'perfOverlay',
     label: 'Performance overlay',
-    description: 'Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.',
+    description: 'Show the performance overlay when the game starts.',
     control: 'toggle',
   },
   {
@@ -498,6 +498,7 @@ export const graphicsTabFields: string[] = [
   'gamma',
   'perfOverlay',
   'panel_scale',
+  'panel_key',
   'perf_alerts',
   'hidePipelineBanner',
 ]
@@ -635,7 +636,8 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
-  panel_scale: 'Scales the F9 FPS overlay.',
+  panel_key: 'Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.',
+  panel_scale: 'Resize the performance overlay and its text.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
   left_stick_curve: 'Quadratic gives finer precision on small stick movements.',
   right_stick_sensitivity: 'Adjusts right stick speed. Below 100% caps turn speed.',

@@ -16,6 +16,9 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Only the current flip controller may publish. An old wait can outlive a cap change.
+pub(super) static ADAPTIVE_HOLDING: AtomicBool = AtomicBool::new(false);
+
 pub(super) fn parse(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         None | Some("") => true,
@@ -271,6 +274,10 @@ impl Default for Pacer {
 }
 
 impl Pacer {
+    pub(super) fn holding(&self) -> bool {
+        self.interval_us != 0
+    }
+
     /// Resume learning from unheld releases.
     fn stop(&mut self) {
         self.interval_us = 0;
@@ -566,9 +573,11 @@ mod tests {
         }
         assert_eq!(pacer.gaps.len(), GAPS);
         assert_eq!(pacer.interval_us, if active { MOST_US } else { 0 });
+        assert_eq!(pacer.holding(), active);
         now += us(HITCH_US + 1);
         assert_eq!(pacer.arrived(now, 16_667), None);
         assert_eq!((pacer.interval_us, pacer.since_look, pacer.run), (0, 0, 0));
+        assert!(!pacer.holding());
         assert!(pacer.natural.is_empty() && pacer.between.is_empty() && pacer.recent.is_empty());
         assert_eq!((pacer.lates, pacer.known_us, pacer.usual_us), (0, 0, 0));
         now += us(500);

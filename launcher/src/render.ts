@@ -34,6 +34,10 @@ import { esc, renderChoices, renderSwitch } from './ui'
 
 const TITLE_CASE: Values = {
   default: 'Auto',
+  pageup: 'Page Up',
+  pagedown: 'Page Down',
+  scrolllock: 'Scroll Lock',
+  printscreen: 'Print Screen',
   borderless: 'Borderless',
   windowed: 'Windowed',
   dlss: 'DLSS',

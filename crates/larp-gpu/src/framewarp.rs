@@ -2363,7 +2363,8 @@ mod tests {
 
     #[test]
     fn warp_allocations_are_tagged_at_creation_once() {
-        let source = include_str!("framewarp.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let source = include_str!("framewarp.rs").replace("\r\n", "\n");
+        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
         let field = include_str!("framewarp/field.rs");
         for code in [source, field] {
             assert_eq!(code.matches(".CreateCommittedResource(").count(), 1);

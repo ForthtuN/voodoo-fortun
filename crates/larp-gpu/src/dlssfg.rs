@@ -73,6 +73,7 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -154,6 +155,12 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
 /// 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+/// Settings are loaded before the gameplay device is created. Only Auto
+/// and DLSS can use Streamline for the initial frame generation request.
+pub(crate) fn dlss_asked_at_start() -> bool {
+    ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
@@ -369,7 +376,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
-fn asked() -> u32 {
+pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
@@ -432,6 +439,14 @@ pub(crate) fn reserved_generated_each() -> u32 {
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+}
+
+/// Whether a layer-managed generator (DLSS or FSR) is currently running or
+/// actually available to run (including across temporary pauses). Blocked or
+/// restart-pending requests, or requests while the layer upscaler is off,
+/// return `false` so native pacing stays eligible.
+pub(crate) fn generator_effective() -> bool {
+    running().is_some() || (wanted().1 != 0 && crate::dlss::on())
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1319,6 +1334,8 @@ struct Cadence {
     arrival: Option<Instant>,
     interval: Option<Duration>,
     kept: Option<Instant>,
+    // Keep the scheduled time separate from the actual entry (wake jitter).
+    kept_due: Option<Instant>,
     paired: bool,
 }
 
@@ -1361,12 +1378,26 @@ enum Show {
 }
 
 impl Show {
-    fn due(self, interval: Duration) -> Option<Instant> {
+    fn due(self, interval: Duration, previous: Option<Instant>) -> Option<Instant> {
         match self {
-            Self::Called { entered, hr: 0, .. } => entered.checked_add(interval / 2),
+            Self::Called { entered, hr: 0, .. } => Some(cadence_due(previous, entered, interval / 2)),
             _ => None,
         }
     }
+}
+
+// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+// The generated picture goes straight to Present here, so advance the previous
+// kept deadline by two steps. Recover lag gradually, with a 3/4-step floor
+// after actual entry and a half-step limit on debt carried into the next pair.
+fn cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) -> Instant {
+    let ideal = entered + step;
+    let Some(previous) = previous else { return ideal };
+    let next = previous + step;
+    let lagging = next.saturating_duration_since(entered) > step / 2;
+    let paced = next + if lagging { step * 7 / 8 } else { step };
+    let floor = step * 3 / 4;
+    paced.clamp(entered + floor, ideal + step / 2)
 }
 
 fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
@@ -1481,6 +1512,7 @@ impl Presenting {
     fn resize_ready(&mut self, done: Finished) {
         retire_completed(&mut self.retiring, done);
         if self.waiting.take().is_some() {
+            wake_pacer();
             CANCELED.fetch_add(1, Relaxed);
         }
         self.reset_cadence();
@@ -1629,8 +1661,11 @@ impl Presenting {
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
         let entered = Instant::now();
-        // SAFETY: the submitted list fills the current buffer of this swap chain.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        let hr = {
+            let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the submitted list fills the current buffer of this swap chain.
+            unsafe { self.swap_chain.Present(sync_interval, flags) }
+        };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
         crate::host::presented(hr);
@@ -1703,6 +1738,7 @@ impl Presenting {
         let Some(due) = self.waiting else { return false };
         self.reap();
         self.waiting = None;
+        wake_pacer();
         wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
         tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
@@ -2227,7 +2263,8 @@ pub(crate) fn present(
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
     let first = p.show(host, Shown::Generated(0), true);
-    let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval)) else {
+    let previous = p.cadence.kept_due.filter(|_| p.cadence.paired);
+    let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval, previous)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
         return match first {
@@ -2242,6 +2279,7 @@ pub(crate) fn present(
     if let Show::Called { returned, .. } = first {
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
     }
+    p.cadence.kept_due = Some(due);
     p.waiting = Some(due);
     // Before the pacer can take the kept picture and find its present failed.
     OBSERVED.shown(Backend::Fsr, each + 1);
@@ -2255,7 +2293,29 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+static SL_EARLIER: Mutex<Option<SlHistory>> = Mutex::new(None);
+
+struct SlHistory {
+    view: View,
+    formats: crate::streamline::DlssgFormats,
+    at: Instant,
+    usual: Option<Duration>,
+}
+
+// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+// Either limit can break continuity. Reseed after a hitch so a sustained
+// frame-rate change cannot keep tripping the old relative threshold.
+fn history_gap(usual: &mut Option<Duration>, interval: Duration) -> bool {
+    if interval > Duration::from_millis(100) || usual.is_some_and(|step| interval > step * 3) {
+        *usual = None;
+        return true;
+    }
+    if !interval.is_zero() {
+        *usual = Some(usual.map_or(interval, |step| (step * 7 + interval) / 8));
+    }
+    false
+}
+
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 // The presentation thread keeps the last eight valid Streamline counts, one
@@ -2333,7 +2393,7 @@ fn retain_when_off(next: Option<Generator>) -> bool {
 
 /// Leave DLSS-G and ask Streamline to release its resources.
 fn streamline_off(next: Option<Generator>) {
-    crate::streamline::dlssg(false, 1, retain_when_off(next));
+    crate::streamline::dlssg(None, 1, retain_when_off(next));
     forget_streamline();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2443,7 +2503,7 @@ fn streamline_frame(
         side.as_ref().map(|p| (p.sent, completed_before, p.retiring.len(), p.lists.len()))
     } else { None };
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    let off = |earlier: &mut Option<SlHistory>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         pause_streamline();
         *earlier = None;
@@ -2454,10 +2514,10 @@ fn streamline_frame(
                     ?side_before, "DLSS-G diagnostic: pause (sent, completed, retiring, lists before frame)");
             }
         }
-        crate::streamline::dlssg(false, count, retain_when_off(Some(Generator::Dlss)));
+        crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
         false
     };
-    let failed = |earlier: &mut Option<View>, reason| {
+    let failed = |earlier: &mut Option<SlHistory>, reason| {
         RESERVED_EACH.store(0, Relaxed);
         off(earlier, &FAILED[Generator::Dlss.index()], reason)
     };
@@ -2493,7 +2553,20 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset);
+    // Both the copied and stretched HUD-less pictures use the swap-chain
+    // format. The copy descriptions are ordered depth, then motion vectors.
+    let [depth, vectors] = &inputs.copies.made_for;
+    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let at = Instant::now();
+    let mut usual = None;
+    let previous = earlier.as_ref().filter(|old| {
+        if old.formats != formats || inputs.reset {
+            return false;
+        }
+        usual = old.usual;
+        !history_gap(&mut usual, at.saturating_duration_since(old.at))
+    });
+    let reset = view.set_history(&mut constants, previous.map(|old| &old.view), inputs.reset);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2713,7 +2786,7 @@ fn streamline_frame(
         );
         rearmed
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count, true) else {
+        let Some(active) = crate::streamline::dlssg(Some(formats), count, true) else {
             return failed(&mut earlier, "dlssg_on_failed");
         };
         active
@@ -2726,7 +2799,7 @@ fn streamline_frame(
         GENERATED_EACH.store(active_count, Relaxed);
     }
     let continuous = continuous && focused && !changed && active_count == count;
-    *earlier = Some(view);
+    *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
@@ -2761,16 +2834,20 @@ fn streamline_frame(
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
+        // frames when DLSS-G has genuinely stopped (#157) or when the preceding
+        // swap-chain Present was not accepted (e.g. DXGI_STATUS_OCCLUDED).
         let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        let extra = if presented >= 2 {
+        if presented >= 2 {
             REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
-        } else {
-            0
-        };
+        }
+        let extra = shown_extra(
+            crate::host::last_present_accepted(),
+            status,
+            presented,
+            focused,
+            grace,
+            active_count,
+        );
         crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
@@ -2903,34 +2980,131 @@ pub(crate) fn before_resize() {
     }
 }
 
+const DEFAULT_FG_SPIN_US: u64 = 750;
+const MAX_FG_SPIN_US: u64 = 3000;
+
+fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+}
+
+fn fg_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("LARP_FG_SPIN_US").ok();
+        let us = parse_fg_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(spin_us = us, "frame generation pacer: spin tail configured (LARP_FG_SPIN_US)");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+// The single process-lifetime worker parks on WAITING while idle. A title
+// catch-up or resize can also invalidate a timed wait while it is unlocked.
+static PACER_TIMER: OnceLock<Option<PacerTimer>> = OnceLock::new();
+
+fn wake_pacer() {
+    if let Some(Some(timer)) = PACER_TIMER.get() {
+        timer.wake();
+    }
+    WAITING.notify_one();
+}
+
+struct PacerTimer {
+    timer: OwnedHandle,
+    wake: OwnedHandle,
+}
+
+impl PacerTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: unnamed auto-reset objects, each fresh handle owned once.
+        unsafe {
+            let raw = CreateWaitableTimerExW(
+                std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            );
+            if raw.is_null() { return None; }
+            let timer = OwnedHandle::from_raw_handle(raw);
+            let raw = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if raw.is_null() { return None; }
+            Some(Self { timer, wake: OwnedHandle::from_raw_handle(raw) })
+        }
+    }
+
+    fn wake(&self) {
+        // SAFETY: the owned event stays live for the call. Auto-reset also
+        // covers a wake between dropping PRESENTING and entering the wait.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake.as_raw_handle()) };
+    }
+
+    // Return to the locked predicate on either signal. On failure fall back
+    // to the condition variable, including a guard against a stalled timer.
+    fn wait_until(&self, at: Instant) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        let handles = [self.timer.as_raw_handle(), self.wake.as_raw_handle()];
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() { return true; }
+        let ticks = -(left.as_nanos().div_ceil(100) as i64);
+        let timeout = left.as_millis() as u32 + 50;
+        // SAFETY: deadlines are bounded by the 100 ms cadence cutoff. Both
+        // handles outlive the synchronous wait and only the pacer arms it.
+        unsafe {
+            if SetWaitableTimer(handles[0], &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout);
+            result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1
+        }
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
+    // SAFETY: only adjust this worker's priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let mut timer = PACER_TIMER.get_or_init(PacerTimer::new).as_ref();
+    let spin = fg_spin_margin();
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting);
-        presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
-                    tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
-                    guard
-                } else {
-                    if let Some(p) = presenting.as_mut()
-                        && p.waiting.is_some()
-                    {
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.reap();
-                        p.waiting = None;
-                        tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
-                        p.kept(host, true);
-                    }
-                    presenting
-                }
-            }
+        let Some(at) = presenting.as_ref().and_then(|p| p.waiting) else {
+            presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            continue;
         };
+        let now = Instant::now();
+        if now < at {
+            let sleep = (at - now).saturating_sub(spin);
+            if sleep.is_zero() {
+                // Instant uses QPC on Windows. Never spin with the owner lock.
+                drop(presenting);
+                while Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+            } else if let Some(clock) = timer {
+                drop(presenting);
+                if !clock.wait_until(now + sleep) {
+                    timer = None;
+                }
+            } else {
+                presenting = WAITING.wait_timeout(presenting, sleep).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+            presenting = held(&PRESENTING);
+            continue;
+        }
+        if let Some(p) = presenting.as_mut() {
+            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+            p.reap();
+            p.waiting = None;
+            tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
+            p.kept(host, true);
+        }
     }
 }
 
@@ -3125,6 +3299,68 @@ mod tests {
     }
 
     #[test]
+    fn cadence_due_tracks_phase_without_accumulating_wake_jitter() {
+        use super::{Duration, Instant, cadence_due};
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let step = ms(8);
+        assert_eq!(cadence_due(None, t, step), t + step);
+        let previous = Some(t + step);
+        // A millisecond of jitter in either direction leaves the deadline alone.
+        for entry in [15, 16, 17] {
+            assert_eq!(cadence_due(previous, t + ms(entry), step), t + ms(24));
+        }
+        // A late generated flip leaves at least 3/4 step for the kept one.
+        assert_eq!(cadence_due(previous, t + ms(20), step), t + ms(26));
+        // At half a step behind keep the full step, then catch up by 1/8.
+        assert_eq!(cadence_due(previous, t + ms(12), step), t + ms(24));
+        assert_eq!(cadence_due(previous, t + Duration::from_micros(11_500), step), t + ms(23));
+        assert_eq!(cadence_due(previous, t + ms(8), step), t + ms(20));
+    }
+
+    #[test]
+    fn pacer_timer_waits_and_consumes_one_wake_even_before_arming() {
+        use super::{Duration, Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        timer.wake();
+        let distant = Instant::now() + Duration::from_secs(5);
+        assert!(timer.wait_until(distant));
+        assert!(Instant::now() < distant);
+        let due = Instant::now() + Duration::from_millis(5);
+        assert!(timer.wait_until(due));
+        assert!(Instant::now() >= due);
+    }
+
+    #[test]
+    fn pacer_timer_shutdown_interrupts_outstanding_wait() {
+        use super::{Duration, Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let timer = &timer;
+            let worker = scope.spawn(move || {
+                let due = Instant::now() + Duration::from_secs(5);
+                ready.send(()).unwrap();
+                assert!(timer.wait_until(due));
+                assert!(Instant::now() < due);
+            });
+            start.recv().unwrap();
+            timer.wake();
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn pacer_spin_is_bounded_and_can_be_disabled() {
+        use super::parse_fg_spin_us;
+        assert_eq!(parse_fg_spin_us(None), 750);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 750);
+        assert_eq!(parse_fg_spin_us(Some("0")), 0);
+        assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
+        assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
+    }
+
+    #[test]
     fn pair_deadline_is_relative_to_actual_entry_even_when_present_blocks() {
         use super::{Cadence, Duration, Instant, Show};
         let us = Duration::from_micros;
@@ -3139,7 +3375,7 @@ mod tests {
                 assert!(cadence.permit(entry, false));
                 for block in [0, period / 2, period / 2 + 2000] {
                     let show = Show::Called { entered: entry, returned: entry + us(block), hr: 0 };
-                    let due = show.due(us(period)).unwrap();
+                    let due = show.due(us(period), None).unwrap();
                     assert_eq!(due - entry, us(period / 2));
                     if period == 16668 && prep == 9000 { assert_eq!(due - (t + us(period)), us(17334)); }
                     assert_eq!(due.saturating_duration_since(entry + us(block)), us((period / 2).saturating_sub(block)));
@@ -3185,13 +3421,13 @@ mod tests {
                 Show::Called { entered: t, returned: t, hr }
             });
             assert_eq!(calls, 1);
-            assert_eq!(show.due(Duration::from_millis(20)).is_some(), hr == 0);
+            assert_eq!(show.due(Duration::from_millis(20), None).is_some(), hr == 0);
         }
         for paired in [true, false] {
             let mut calls = 0;
             let show = deliver_kept(paired, || { calls += 1; Show::NotSubmitted });
             assert_eq!(calls, if paired { 2 } else { 1 });
-            assert!(show.due(Duration::from_millis(20)).is_none());
+            assert!(show.due(Duration::from_millis(20), None).is_none());
         }
     }
 
@@ -3208,6 +3444,26 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn history_gap_enforces_both_strict_limits_and_recovers() {
+        use super::{Duration, history_gap};
+        let ms = Duration::from_millis;
+        let mut usual = None;
+        assert!(!history_gap(&mut usual, ms(0)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert!(!history_gap(&mut usual, ms(48)));
+        assert_eq!(usual, Some(ms(20)));
+        assert!(history_gap(&mut usual, ms(60) + Duration::from_micros(1)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(40)));
+        assert!(!history_gap(&mut usual, ms(100)));
+        assert!(history_gap(&mut usual, ms(100) + Duration::from_micros(1)));
+        assert!(history_gap(&mut usual, ms(200)));
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert_eq!(usual, Some(ms(16)));
     }
 
     #[test]
@@ -3508,6 +3764,28 @@ mod tests {
         assert_eq!(super::reflex_present_frame(true, 42), 42);
         assert_eq!(super::reflex_present_frame(false, 42), 0);
         assert_eq!(super::reflex_present_frame(true, 0), 0);
+    }
+
+    #[test]
+    fn shown_extra_requires_an_accepted_base_present() {
+        assert_eq!(super::shown_extra(true, 0, 2, true, 0, 1), 1);
+        assert_eq!(super::shown_extra(true, 0, 1, true, 3, 2), 2);
+        assert_eq!(super::shown_extra(true, 0, 1, false, 3, 2), 0);
+        // Occluded or failed base Present must never fabricate generated frames on F9.
+        assert_eq!(super::shown_extra(false, 0, 2, true, 0, 1), 0);
+        assert_eq!(super::shown_extra(false, 0, 1, true, 3, 2), 0);
+    }
+}
+
+fn shown_extra(accepted: bool, status: u32, presented: u32, focused: bool, grace: u32, active_count: u32) -> u32 {
+    if !accepted {
+        0
+    } else if presented >= 2 {
+        presented - 1
+    } else if status == 0 && focused && grace > 0 {
+        active_count
+    } else {
+        0
     }
 }
 

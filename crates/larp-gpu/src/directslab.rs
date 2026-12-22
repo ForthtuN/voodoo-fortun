@@ -20,6 +20,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -92,11 +93,43 @@ impl FreeRuns {
     }
 }
 
+// Charge both pools together, including concurrent device calls and slabs
+// still queued for deferred release. Retiring slices are no longer live.
+static BACKING_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+// Bound total direct-slab backing directly instead of refusing on DXGI
+// target pressure: falling back to 64 KiB-aligned owned slabs costs more VRAM
+// once ~65 small buffers miss, which hits 8 GB cards and the 12 GB FG reserve.
+fn may_grow_slab(live: u64, backing: u64, budget: u64) -> bool {
+    let cap = (budget / 16).clamp(64 << 20, 256 << 20);
+    let next = backing.saturating_add(SLAB_SIZE);
+    next <= cap && next <= live.saturating_mul(2).saturating_add(32 << 20)
+}
+
+struct SlabCharge<'a>(&'a AtomicU64);
+
+impl<'a> SlabCharge<'a> {
+    fn reserve(bytes: &'a AtomicU64, live: u64, budget: u64) -> Option<Self> {
+        bytes.fetch_update(Relaxed, Relaxed, |current| {
+            may_grow_slab(live, current, budget).then(|| current + SLAB_SIZE)
+        }).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for SlabCharge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(SLAB_SIZE, Relaxed);
+    }
+}
+
 struct Slab {
     buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
     ranges: SlabRanges,
+    _charge: SlabCharge<'static>,
 }
 
 #[derive(Default)]
@@ -153,6 +186,20 @@ impl Retired {
     }
 }
 
+// Prefer the fullest fit so sparser slabs drain. A fragmented free list
+// can have enough total space without a single usable run.
+fn pick_fullest_slab<'a>(slabs: impl Iterator<Item = (u64, &'a SlabRanges)>, len: u64) -> Option<u64> {
+    slabs
+        .filter_map(|(id, ranges)| {
+            let tail = USABLE - ranges.bump;
+            let free = tail + ranges.free.bytes;
+            (tail >= len || (ranges.free.bytes >= len && ranges.free.spans.values().any(|&n| n >= len)))
+                .then_some((free, id))
+        })
+        .min()
+        .map(|(_, id)| id)
+}
+
 struct SlabPool {
     next_id: u64,
     slabs: BTreeMap<u64, Slab>,
@@ -183,23 +230,11 @@ impl SlabPool {
         }
     }
 
-    /// Tries to allocate `alloc_len` from an existing slab (oldest first so
-    /// newest slabs empty and release first). Returns `(slab_id, offset,
-    /// buffer, data, gpu, needs_zero)`.
     fn try_take(&mut self, alloc_len: u64) -> Option<(u64, u64, ID3D12Resource, *mut u8, u64, bool)> {
-        for (&slab_id, slab) in &mut self.slabs {
-            if let Some((offset, needs_zero)) = slab.ranges.take(alloc_len) {
-                return Some((
-                    slab_id,
-                    offset,
-                    slab.buffer.clone(),
-                    slab.data,
-                    slab.gpu + offset,
-                    needs_zero,
-                ));
-            }
-        }
-        None
+        let id = pick_fullest_slab(self.slabs.iter().map(|(&id, slab)| (id, &slab.ranges)), alloc_len)?;
+        let slab = self.slabs.get_mut(&id)?;
+        let (offset, needs_zero) = slab.ranges.take(alloc_len)?;
+        Some((id, offset, slab.buffer.clone(), slab.data, slab.gpu + offset, needs_zero))
     }
 }
 
@@ -227,6 +262,7 @@ impl Drop for DirectLease {
         let mut pool = pool_for(self.kind).lock().unwrap_or_else(|e| e.into_inner());
         let slab = pool.slabs.get_mut(&self.slab_id).expect("live direct slab");
         slab.ranges.retire();
+        LIVE_BYTES.fetch_sub(self.alloc_len, Relaxed);
         // The command list being recorded may not yet have incremented
         // started(). Keep the range until that next submission finishes.
         pool.retired.push_back(Retired {
@@ -292,14 +328,17 @@ fn enabled(host: &crate::host::Host) -> bool {
             Ok("0") => Some(false),
             _ => None,
         };
-        enabled_for(asked, host.adapter_memory()) && host.card_mapped_supported()
+        // Keep the explicit alias-sharing opt-out, but the alias pool's
+        // automatic 10 GiB budget threshold does not apply to direct slabs.
+        enabled_for(asked, host.adapter_memory())
+            && std::env::var("LARP_ALIAS_SHARE").as_deref() != Ok("0")
+            && host.card_mapped_supported()
     })
 }
 
 fn enabled_for(asked: Option<bool>, dedicated: u64) -> bool {
-    // Match heaps::heap_size_for. A lower launch budget alone should
-    // not opt a card with 10 GiB or more into sub-allocation.
-    asked.unwrap_or(dedicated != 0 && dedicated < (10 << 30))
+    // Cover 8 GB and 12 GB cards without pulling in 16 GB cards that report ~15.7-15.9 GiB.
+    asked.unwrap_or(dedicated != 0 && dedicated < (14 << 30))
 }
 
 /// Rounded slice length for a title buffer of `len` bytes, or `None` if it
@@ -318,7 +357,7 @@ fn slice_len(len: u64) -> Option<u64> {
 pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAlloc> {
     let alloc_len = eligible_slice(len, readback)?;
     let host = crate::host::host()?;
-    if !enabled(host) || !crate::cardmem::share_pool() {
+    if !enabled(host) {
         return None;
     }
     alloc_slice(host, kind, alloc_len)
@@ -341,6 +380,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
+            let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+            let charge = SlabCharge::reserve(&BACKING_BYTES, LIVE_BYTES.load(Relaxed), budget)?;
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host
                 .direct_slab_buffer(SLAB_SIZE)
@@ -365,6 +406,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
                     slab_id,
                     Slab {
                         buffer: buf,
+                        _charge: charge,
                         data,
                         gpu: base_gpu,
                         ranges: SlabRanges {
@@ -390,6 +432,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
         unsafe { zero_slice(slice_ptr, alloc_len as usize) };
     }
 
+    LIVE_BYTES.fetch_add(alloc_len, Relaxed);
     Some(DirectAlloc {
         buffer,
         gpu,
@@ -546,11 +589,53 @@ pub(crate) mod tests {
     #[test]
     fn default_policy_requires_low_dedicated_vram_with_an_explicit_override() {
         assert!(enabled_for(None, 8 << 30));
-        assert!(enabled_for(None, (10 << 30) - 1));
-        assert!(!enabled_for(None, 10 << 30));
+        assert!(enabled_for(None, 10 << 30));
+        assert!(enabled_for(None, 12 << 30));
+        assert!(enabled_for(None, (14 << 30) - 1));
+        assert!(!enabled_for(None, 14 << 30));
+        assert!(!enabled_for(None, (16 << 30) - (256 << 20)));
+        assert!(!enabled_for(None, 16 << 30));
         assert!(!enabled_for(None, 0));
         assert!(enabled_for(Some(true), 24 << 30));
         assert!(!enabled_for(Some(false), 8 << 30));
+    }
+
+    #[test]
+    fn pick_fullest_slab_requires_one_contiguous_fit_and_breaks_ties_by_id() {
+        let sparse = SlabRanges::default();
+        let mut full = SlabRanges { bump: USABLE, ..Default::default() };
+        full.free.give(0, ALIGN);
+        full.free.give(3 * ALIGN, ALIGN);
+        let pick = |ranges: &SlabRanges| pick_fullest_slab([(1, &sparse), (3, ranges), (2, ranges)].into_iter(), 2 * ALIGN);
+        assert_eq!(pick(&full), Some(1));
+        assert_eq!(pick_fullest_slab([(2, &full)].into_iter(), 2 * ALIGN), None);
+        full.free.give(ALIGN, ALIGN);
+        assert_eq!(pick(&full), Some(2));
+    }
+
+    #[test]
+    fn may_grow_slab_enforces_backing_cap_and_live_limits() {
+        let mib = 1 << 20;
+        for (budget, cap) in [(512, 64), (2048, 128), (8192, 256)] {
+            assert!(may_grow_slab(cap * mib, cap * mib - SLAB_SIZE, budget * mib));
+            assert!(!may_grow_slab(cap * mib, cap * mib, budget * mib));
+        }
+        assert!(may_grow_slab(0, 0, 8 << 30));
+        assert!(may_grow_slab(2 * mib, 32 * mib, 8 << 30));
+        assert!(!may_grow_slab(2 * mib - 1, 32 * mib, 8 << 30));
+    }
+
+    #[test]
+    fn concurrent_growth_reserves_the_last_slot_only_once_and_returns_it_on_drop() {
+        let bytes = AtomicU64::new(28 << 20);
+        let reserve = || SlabCharge::reserve(&bytes, 0, 8 << 30);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(reserve);
+            let ours = reserve();
+            assert_ne!(other.join().unwrap().is_some(), ours.is_some());
+        });
+        assert_eq!(bytes.load(Relaxed), 28 << 20);
+        assert!(reserve().is_some());
     }
 
     pub(crate) fn gpu_reads_pattern(host: &crate::host::Host, buffer: &ID3D12Resource, offset: u64, byte: u8) {

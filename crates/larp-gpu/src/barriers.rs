@@ -1506,6 +1506,10 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1513,7 +1517,37 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
+}
+
+fn card_source(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    // Only GPU buffer writers (UAV shaders, ClearUAV, prior copies).
+    Buffer {
+        sync: [shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+fn card_destination(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE.
+    let read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    Buffer {
+        sync: [SYNC_COPY, read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+fn reversed(mut barrier: Buffer) -> Buffer {
+    barrier.sync.reverse();
+    barrier.access.reverse();
+    barrier
 }
 
 fn card_copy_barriers_before(
@@ -1522,15 +1556,6 @@ fn card_copy_barriers_before(
     dst: *mut core::ffi::c_void,
     dst_was_readable: bool,
 ) -> ([Buffer; 2], usize) {
-    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
-    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
-    // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
-    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies), never SYNC_ALL / ACCESS_COMMON, which drains graphics
-    // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
     let mut barriers = [Buffer {
         sync: [0, 0],
         access: [0, 0],
@@ -1540,23 +1565,11 @@ fn card_copy_barriers_before(
     }; 2];
     let mut count = 0;
     if dst_was_readable {
-        barriers[count] = Buffer {
-            sync: [dst_read_sync, SYNC_COPY],
-            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
-            resource: dst,
-            offset: 0,
-            size: u64::MAX,
-        };
+        barriers[count] = reversed(card_destination(compute, dst));
         count += 1;
     }
     if let Some(src) = src {
-        barriers[count] = Buffer {
-            sync: [writer_sync, SYNC_COPY],
-            access: [writer_access, ACCESS_COPY_SOURCE],
-            resource: src,
-            offset: 0,
-            size: u64::MAX,
-        };
+        barriers[count] = card_source(compute, src);
         count += 1;
     }
     (barriers, count)
@@ -1567,31 +1580,63 @@ fn card_copy_barriers_after(
     src: Option<*mut core::ffi::c_void>,
     dst: *mut core::ffi::c_void,
 ) -> ([Buffer; 2], usize) {
-    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
-    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    // CopyBufferRegion only reads `src`; only subsequent GPU buffer writes need
-    // WAR ordering after `SYNC_COPY`, never a full-GPU SYNC_ALL / ACCESS_COMMON stall.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
-    let mut barriers = [Buffer {
-        sync: [SYNC_COPY, dst_read_sync],
-        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
-        resource: dst,
-        offset: 0,
-        size: u64::MAX,
-    }; 2];
-    let mut count = 1;
+    let mut barriers = [card_destination(compute, dst); 2];
     if let Some(src) = src {
-        barriers[count] = Buffer {
-            sync: [SYNC_COPY, writer_sync],
-            access: [ACCESS_COPY_SOURCE, writer_access],
-            resource: src,
-            offset: 0,
-            size: u64::MAX,
-        };
-        count += 1;
+        barriers[1] = reversed(card_source(compute, src));
+        (barriers, 2)
+    } else {
+        (barriers, 1)
     }
-    (barriers, count)
+}
+
+type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
+
+fn snapshot_barriers(
+    compute: bool,
+    sources: impl Iterator<Item = *mut core::ffi::c_void>,
+    slabs: impl Iterator<Item = *mut core::ffi::c_void>,
+) -> (SnapshotBarriers, SnapshotBarriers) {
+    let mut before = SnapshotBarriers::new();
+    // Buffer access resets across ExecuteCommandLists. Each private slab
+    // starts here with was_readable = false, including pooled slabs.
+    // Distinct shadow slices can share a source, so deduplicate by buffer.
+    let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
+    for src in sources {
+        if !before.iter().any(|b| b.resource == src) {
+            let barrier = card_source(compute, src);
+            before.push(barrier);
+            after.push(reversed(barrier));
+        }
+    }
+    (before, after)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn snapshot_barrier_counts<'a>(
+    compute: bool,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    slabs: &[ID3D12Resource],
+) -> (usize, usize) {
+    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    (before.len(), after.len())
+}
+
+/// One pair of groups around all disjoint copies. The read-only zero
+/// upload is never a UAV writer and is not in the source set.
+pub(crate) fn fed_snapshots<'a>(
+    list: &ID3D12GraphicsCommandList7,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    slabs: &[ID3D12Resource],
+    copy: impl FnOnce(),
+) {
+    // SAFETY: the caller supplies the open graphics or compute prelude.
+    let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    if !before.is_empty() {
+        record_buffers_on(list, &before);
+    }
+    copy();
+    record_buffers_on(list, &after);
 }
 
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
@@ -2861,7 +2906,7 @@ mod tests {
 
     #[test]
     fn title_dispatches_are_counted_right_before_they_are_recorded() {
-        let draw = include_str!("draw.rs");
+        let draw = include_str!("draw.rs").replace("\r\n", "\n");
         for (name, call, command) in [
             ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch("),
             (
@@ -3944,6 +3989,35 @@ mod copy_source_layout_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fed_prelude_orders_each_source_once_and_only_releases_fresh_slabs_after_copy() {
+        let [a, b, x, y] = [1usize, 2, 3, 4].map(|v| v as *mut core::ffi::c_void);
+        for compute in [false, true] {
+            let (before, after) = snapshot_barriers(compute, [a, b, a].into_iter(), [x, y].into_iter());
+            assert_eq!(before.len(), 2);
+            assert_eq!(after.len(), 4);
+            let shader = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+            let writers = shader | SYNC_CLEAR_UAV | SYNC_COPY;
+            let reads = if compute { shader } else { shader | SYNC_DRAW };
+            for (i, src) in [a, b].into_iter().enumerate() {
+                assert_eq!(before[i].resource, src);
+                assert_eq!(before[i].sync, [writers, SYNC_COPY]);
+                assert_eq!(before[i].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+                assert_eq!(after[i + 2].resource, src);
+                assert_eq!(after[i + 2].sync, [SYNC_COPY, writers]);
+                assert_eq!(after[i + 2].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
+            }
+            for (i, dst) in [x, y].into_iter().enumerate() {
+                assert_eq!(after[i].resource, dst);
+                assert_eq!(after[i].sync, [SYNC_COPY, reads]);
+                assert_eq!(after[i].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
+            }
+            let (before, after) = snapshot_barriers(compute, std::iter::empty(), [x].into_iter());
+            assert!(before.is_empty());
+            assert_eq!(after.len(), 1);
         }
     }
 

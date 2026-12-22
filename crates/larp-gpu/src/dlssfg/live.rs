@@ -209,6 +209,7 @@ fn dlss_cause(nvidia: bool, xess_chosen: bool, cause: Option<Cause>, hooked: boo
     }
     // Results of sl_result.h, as in `streamline::support_error`.
     match cause {
+        Some(Cause::NotRequested) => Blocked::Startup,
         Some(Cause::Files) => Blocked::NotInstalled,
         Some(Cause::Unsupported(2)) => Blocked::Unsupported("DLSS needs a newer NVIDIA driver. Update it, then restart the game."),
         Some(Cause::Unsupported(3)) => Blocked::Unsupported("DLSS needs a newer Windows. Update it, then restart the PC."),
@@ -333,6 +334,7 @@ mod tests {
         assert_eq!(dlss_cause(true, false, Some(Cause::Unsupported(7)), false), Blocked::NeedsUnlock);
         // With a hook, or on RTX 50, the unlocker is not the remedy.
         assert!(matches!(dlss_cause(true, false, six, true), Blocked::Unsupported(_)));
+        assert_eq!(dlss_cause(true, false, Some(Cause::NotRequested), false), Blocked::Startup);
         assert_eq!(dlss_cause(true, false, Some(Cause::Files), false), Blocked::NotInstalled);
         assert_eq!(dlss_cause(true, true, None, false), Blocked::XessChosen);
         for cause in [None, six, Some(Cause::Files)] {

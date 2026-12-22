@@ -51,19 +51,28 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 // Two-phase retirement adapted from recompdev/tequila 49973e7 (W5A, GPL-3.0).
-/// Follow Streamline when it owns the swap chain. On the plain path
-/// LARP_SWAP_BUFFERS selects the retirement depth only.
+/// Follow the active swap chain's buffer depth (Streamline or native
+/// `LARP_SWAPCHAIN_BUFFERS`), treating `LARP_SWAP_BUFFERS` as an additional
+/// minimum retirement depth on the plain path.
 pub(crate) fn swap_buffers() -> u64 {
-    if !crate::xefg::on() && crate::streamline::active() {
-        u64::from(crate::streamline::buffers())
+    let chain = u64::from(crate::host::swap_chain_buffers());
+    if !crate::xefg::presents() && crate::streamline::active() {
+        chain
     } else {
-        static COUNT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *COUNT.get_or_init(|| plain_swap_buffers(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
+        static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let explicit = *OVERRIDE.get_or_init(|| {
+            parse_swap_buffers_override(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref())
+        });
+        plain_swap_buffers(chain, explicit)
     }
 }
 
-fn plain_swap_buffers(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(3).clamp(2, 4) as u64
+fn parse_swap_buffers_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).map(|n| n.clamp(2, 4) as u64)
+}
+
+fn plain_swap_buffers(chain: u64, explicit: Option<u64>) -> u64 {
+    chain.max(explicit.unwrap_or(0))
 }
 
 fn frames_for(buffers: u64) -> u64 {
@@ -440,9 +449,14 @@ mod tests {
         assert_eq!(frames_for(3), 4);
         assert_eq!(frames_for(4), 5);
         assert_eq!(frames_for(8), 9);
-        for (raw, expected) in [(None, 3), (Some("bad"), 3), (Some(" 4 "), 4), (Some("9"), 4), (Some("1"), 2)] {
-            assert_eq!(plain_swap_buffers(raw), expected);
+        for (raw, expected) in [(None, None), (Some("bad"), None), (Some(" 4 "), Some(4)), (Some("9"), Some(4)), (Some("1"), Some(2))] {
+            assert_eq!(parse_swap_buffers_override(raw), expected);
         }
+        // Native 4-buffer swap chains get 5 retirement frames even when LARP_SWAP_BUFFERS is unset.
+        assert_eq!(frames_for(plain_swap_buffers(3, None)), 4);
+        assert_eq!(frames_for(plain_swap_buffers(4, None)), 5);
+        assert_eq!(frames_for(plain_swap_buffers(2, Some(4))), 5);
+        assert_eq!(frames_for(plain_swap_buffers(4, Some(2))), 5);
     }
 
     #[test]

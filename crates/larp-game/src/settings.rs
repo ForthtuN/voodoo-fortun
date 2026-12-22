@@ -117,8 +117,10 @@ pub enum Target {
     TrafficDensity,
     /// Live reduction of the picture's yellow cast (`larp_gpu::color_filter`).
     ColorFilter,
-    /// F9 performance overlay size relative to the monitor's text scale.
+    /// Performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Host virtual key for cycling the performance overlay. Zero disables it.
+    PanelKey,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -174,6 +176,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::PanelKey => Some("f9"),
             Target::PerfAlerts => Some("auto"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
@@ -223,6 +226,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
+            | Target::PanelKey
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
@@ -419,6 +423,28 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// Shared by settings.ini readers in the launcher and runtime. Aliases
+    /// resolve only to declared choices, never an arbitrary virtual key.
+    pub fn choice_index(&self, value: &str) -> Option<usize> {
+        let value = if self.target == Target::PanelKey {
+            match value.to_ascii_lowercase().as_str() {
+                "none" | "disabled" => "off",
+                "ins" => "insert",
+                "pgup" | "page up" => "pageup",
+                "pgdn" | "page down" => "pagedown",
+                "scrlk" | "scroll lock" => "scrolllock",
+                "prtsc" | "print screen" => "printscreen",
+                _ => value,
+            }
+        } else {
+            value
+        };
+        self.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)).or_else(|| {
+            let number = value.parse::<f64>().ok()?;
+            self.choices.iter().position(|c| (c.value - number).abs() < 1e-4)
+        })
+    }
+
     /// The launcher calls the profile-dependent upscaler default Auto.
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
@@ -476,6 +502,29 @@ const DRAW_SCALE: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
+];
+// Virtual keys in menu order. F10 belongs to the settings menu.
+const PANEL_KEYS: &[Choice] = &[
+    c("f1", 0x70 as f64),
+    c("f2", 0x71 as f64),
+    c("f3", 0x72 as f64),
+    c("f4", 0x73 as f64),
+    c("f5", 0x74 as f64),
+    c("f6", 0x75 as f64),
+    c("f7", 0x76 as f64),
+    c("f8", 0x77 as f64),
+    c("f9", 0x78 as f64),
+    c("f11", 0x7A as f64),
+    c("f12", 0x7B as f64),
+    c("insert", 0x2D as f64),
+    c("home", 0x24 as f64),
+    c("end", 0x23 as f64),
+    c("pageup", 0x21 as f64),
+    c("pagedown", 0x22 as f64),
+    c("pause", 0x13 as f64),
+    c("scrolllock", 0x91 as f64),
+    c("printscreen", 0x2C as f64),
+    c("off", 0x00 as f64),
 ];
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
@@ -680,7 +729,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_paper_white",
         page: Page::Picture,
         label: "HDR HUD brightness",
-        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
+        about: "Brightness of the HUD, the game's menus and the performance and settings overlays in HDR, in nits. The default is 150.",
         target: Target::HdrPaperWhite,
         choices: HDR_PAPER_WHITES,
         when: When::Now,
@@ -932,7 +981,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the performance overlay).",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
@@ -1165,11 +1214,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
-        about: "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.",
+        about: "Resize the performance overlay and its text. Large sizes shrink to fit the screen.",
         target: Target::PanelScale,
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "panel_key",
+        page: Page::Picture,
+        label: "Performance overlay key",
+        about: "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.",
+        target: Target::PanelKey,
+        choices: PANEL_KEYS,
+        when: When::Now,
+        env: Some("LARP_PANEL_KEY"),
     },
     Setting {
         key: "perf_alerts",
@@ -1538,7 +1597,8 @@ mod tests {
         assert!(def.about.contains("F11") && !def.about.contains('\u{2014}'));
         // Next to the performance overlay's own option.
         let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
-        assert_eq!(at("perf_alerts"), at("panel_scale") + 1);
+        assert_eq!(at("panel_key"), at("panel_scale") + 1);
+        assert_eq!(at("perf_alerts"), at("panel_key") + 1);
     }
 
     #[test]
