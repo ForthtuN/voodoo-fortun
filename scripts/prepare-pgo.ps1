@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'PGO merge is CI-only for the exact checkout.' }
 if ($env:GITHUB_SHA -cne $Commit) {
     $reuse = $env:GITHUB_REPOSITORY -ieq 'ForthtuN/vodka' -and
-        $env:GITHUB_REF -ceq 'refs/heads/work/vodka-v090rc2-fortun' -and
+        $env:GITHUB_REF -ceq 'refs/heads/work/vodka-v090rc4-fortun' -and
         $Commit -ceq '18ed43dc9b67b97da0b21523648676093f0ef63d' -and $TrainingRunId -ceq '49965970304'
     git merge-base --is-ancestor $Commit HEAD
     if (-not $reuse -or $LASTEXITCODE -ne 0) { throw 'Profile reuse is limited to the approved version branch and pinned ancestor.' }
