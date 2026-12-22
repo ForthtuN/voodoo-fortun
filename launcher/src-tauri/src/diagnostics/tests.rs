@@ -298,6 +298,28 @@ fn malformed_or_missing_inputs_produce_no_raw_errors_or_untrusted_settings() {
 }
 
 #[test]
+fn copied_report_masks_network_addresses_without_rewriting_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    let line = Line {
+        source: "stderr",
+        text: "connect [2001:db8::7]:443 via ::ffff:192.0.2.8 failed".into(),
+    };
+    history.record(0, &[LogEvent::new(&line, Kind::Play, false)], None);
+    let original = history.lines.clone();
+    let text = report(
+        &Config::default(),
+        temp.path(),
+        &history,
+        1,
+        &hardware_fixture(),
+    );
+    assert!(text.contains("connect [<ADDRESS>]:443 via <ADDRESS> failed"));
+    assert!(!text.contains("2001:db8") && !text.contains("192.0.2.8"));
+    assert_eq!(history.lines, original);
+}
+
+#[test]
 fn source_tails_are_bounded_independent_and_chronological() {
     let temp = tempfile::tempdir().unwrap();
     let mut history = History::default();

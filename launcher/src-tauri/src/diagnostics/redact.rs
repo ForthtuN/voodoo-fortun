@@ -2,25 +2,65 @@
 //! native, escaped debug strings, file URIs or Windows extended-length names.
 use crate::config::Paths;
 use regex::{Regex, RegexBuilder};
-use std::{path::Path, sync::LazyLock};
+use std::{borrow::Cow, net::Ipv6Addr, path::Path, sync::LazyLock};
 
 static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/+").unwrap());
 static EXTENDED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/{2,}\?/+(?:unc/+)?").unwrap());
 static OTHER_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    // Err on the side of dropping the rest of an unquoted path with spaces.
-    Regex::new(r#"(?i)(?:[a-z]:/+|//+|(?:^|[\s=:(\["'])/(?:[^/])|(?:^|[\s=:(\["'])~/)[^"<>\r\n]*"#)
+    // A masked address inside a path must not expose the rest of it.
+    Regex::new(r#"(?i)(?:[a-z]:/+|//+|(?:^|[\s=:(\["'])/(?:<ADDRESS>|[^/])|(?:^|[\s=:(\["'])~/)(?:<ADDRESS>|[^"<>\r\n])*"#)
         .unwrap()
 });
 // Also catch relative profile paths, and profiles below a configured drive root.
 static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:users|home|documents and settings)/+[^/<>"\r\n]+"#).unwrap()
+    Regex::new(r#"(?i)\b(?:users|home|documents and settings)/+(?:<ADDRESS>|[^/<>"\r\n])+"#)
+        .unwrap()
 });
 static PRIVATE_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|computername|machine[_-]?name|user|userprofile)\s*[:=]|(?:^|\s)host\s*[:=]|\bbearer\s+").unwrap()
 });
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\w.+%-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
+
+// Find candidates only. Let the standard library distinguish IPv6 from
+// timestamps and other colon-separated diagnostics. Keep ports outside [].
+static IPV6: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\b[0-9a-f]{1,4}:[0-9a-f]*:|::)[0-9a-f:]*(?:\.[0-9]{1,3}){0,3}(?:%[\w.-]+)?")
+        .unwrap()
+});
+
+fn redact_ipv6(line: &str) -> Cow<'_, str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    IPV6.replace_all(line, |caps: &regex::Captures<'_>| {
+        let m = caps.get(0).unwrap();
+        let token = &line[m.range()];
+        let address = token.split('%').next().unwrap();
+        let at_end = !line[m.end()..].starts_with(word);
+        // A label followed by an address starting with :: (e.g. peer:::1).
+        if token.starts_with(":::") && at_end && address[1..].parse::<Ipv6Addr>().is_ok() {
+            return Cow::Borrowed(":<ADDRESS>");
+        }
+        // Keep Rust paths such as module::add and <T as Add>::add intact.
+        let before = &line[..m.start()];
+        if before.ends_with(word)
+            || (token.starts_with("::") && before.ends_with('>') && !before.ends_with("->"))
+        {
+            return Cow::Borrowed(token);
+        }
+        if at_end && address.parse::<Ipv6Addr>().is_ok() {
+            return Cow::Borrowed("<ADDRESS>");
+        }
+        // A message like ":failed" can contribute hex digits to the match.
+        if let Some((ip, suffix)) = token.rsplit_once(':')
+            && (suffix.is_empty() || !at_end)
+            && ip.parse::<Ipv6Addr>().is_ok()
+        {
+            return Cow::Owned(format!("<ADDRESS>:{suffix}"));
+        }
+        Cow::Borrowed(token)
+    })
+}
 
 fn normalize(text: &str) -> String {
     let text = text.replace('\\', "/");
@@ -142,7 +182,11 @@ impl Redactor {
                 })
                 .into_owned();
         }
-        line = OTHER_PATH.replace_all(&line, "<PATH>").into_owned();
+        // Handle IPv6 before a network prefix (::/64) looks like a path
+        // or the dotted tail of a mapped address is redacted separately.
+        line = OTHER_PATH
+            .replace_all(&redact_ipv6(&line), "<PATH>")
+            .into_owned();
         line = PROFILE.replace_all(&line, "<HOME>").into_owned();
         line = ADDRESS.replace_all(&line, "<ADDRESS>").into_owned();
         for name in &self.names {
@@ -190,9 +234,60 @@ mod tests {
     }
 
     #[test]
+    fn redact_ipv6_addresses_without_hiding_diagnostic_context() {
+        let s = scrubber();
+        for (input, expected) in [
+            ("peer=2001:db8::42", "peer=<ADDRESS>"),
+            ("peer=2001:db8::42: timeout", "peer=<ADDRESS>: timeout"),
+            ("peer=2001:db8::1:timeout", "peer=<ADDRESS>:timeout"),
+            ("peer=2001:db8::1:failed", "peer=<ADDRESS>:failed"),
+            ("src->2001:db8::1->::1", "src-><ADDRESS>-><ADDRESS>"),
+            ("peer:::1", "peer:<ADDRESS>"),
+            ("route=2001:db8::/64", "route=<ADDRESS>/64"),
+            (
+                "src=[::1]:4040 dst=[fe80::a%25en0]:8080",
+                "src=[<ADDRESS>]:4040 dst=[<ADDRESS>]:8080",
+            ),
+            ("remote:2001:db8::1", "remote:<ADDRESS>"),
+            (
+                "[2001:0DB8:0000:0001:0002:0003:0004:0005]:443",
+                "[<ADDRESS>]:443",
+            ),
+            ("local [fe80::a:b%12]:4040", "local [<ADDRESS>]:4040"),
+            ("device=fe80::aa%enp0s3", "device=<ADDRESS>"),
+            ("mapped ::ffff:192.0.2.16", "mapped <ADDRESS>"),
+            (
+                "peer 2001:db8::, next ::1.",
+                "peer <ADDRESS>, next <ADDRESS>.",
+            ),
+        ] {
+            assert_eq!(s.line(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn preserve_module_paths_timestamps_and_other_colon_separated_values() {
+        let s = scrubber();
+        for line in [
+            "12:34:56.789 ERROR larp_gpu::host: device lost 0x887A0005",
+            "larp_gpu::cache::add failed in foo::dead_code",
+            "frame <T as core::ops::Add>::add in Foo<T>::{closure#0}",
+            "WARN adapter 10:20:30:40:50:60",
+            "larp_gpu::d3d12::device::create: step 1",
+            "info std::thread::Builder video::decoder::ffmpeg",
+            "0xC0000005 amdxc64.dll+0x1234",
+        ] {
+            assert_eq!(s.line(line), line);
+        }
+    }
+
+    #[test]
     fn remove_unknown_roots_names_network_addresses_and_secrets() {
         let s = scrubber();
         for input in [
+            "/tmp/2001:db8::1/A Private Name/log",
+            "file=/2001:db8::1/A Private Name/log",
+            "relative=Users/2001:db8::1-private name/settings",
             r"reading \\other-pc\secret\A Private Name\save",
             r"dir=\\?\UNC\other-pc\secret\A Private Name\save",
             r"file=C:\Users\A Private Name\file",

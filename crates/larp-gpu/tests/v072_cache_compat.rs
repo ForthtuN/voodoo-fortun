@@ -134,6 +134,12 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 
 #[test]
 fn pipeline_keys() {
+    // 16x anisotropic filtering (`LARP_ANISO_16`, on by default) moved three of
+    // these: the identity names it, `build` raises the static samplers it is
+    // for, and `samplers.rs` lists their 16x forms after the title's 27. The
+    // names of the pipelines without one stay (`places_lookup_encodes_title_and_unlisted_with_generation`),
+    // and so do all of them with the option off: measured, 6857 of 6857 were
+    // read from an earlier build's cache, and 45 of 6859 made again with it on.
     pin(
         "warm identity",
         [
@@ -144,7 +150,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "159820eaf15639f4ea4dfe516ba2e0de7b13000b628c250ab2c9b10a16fb04be",
+        "55b5d8094b1e19c7d87da746f38b74cc611097513e0951392718cd0262ee1428",
     );
     pin(
         "pipeline keys",
@@ -171,7 +177,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "166e4234f6dee1ad79e7d08bcb762b7b6fb540ba45a82ca0430f1d6720b3ec29",
+        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -179,7 +185,7 @@ fn pipeline_keys() {
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
         // The snapshot includes Wine priming (#3377). Native places and descriptor fields are unchanged.
-        "7132ec38df49da669dc8a40a82a3f1ee524568a27c592f5e2476637be76e7b04",
+        "e627e777d017f6248386f11554199c4af3cb7c988aaa0f969c35b7ed230bae37",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(

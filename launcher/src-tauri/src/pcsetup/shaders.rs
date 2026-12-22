@@ -39,10 +39,7 @@ pub(crate) fn shader_extension(name: &str) -> Option<&str> {
 
 /// Match the shader filenames packaged by scripts/build-release.ps1.
 pub(crate) fn release_shader_name(name: &str) -> bool {
-    matches!(
-        shader_extension(name),
-        Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs")
-    )
+    shader_extension(name).is_some_and(|ext| PACK_EXTENSIONS.contains(&ext))
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
@@ -72,9 +69,12 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+        if RELEASE_SHADERS.binary_search(&lower.as_str()).is_ok() {
             audit.vodka_files += 1;
             audit.missing.remove(name);
+        } else if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+            // The renderer skips retired files. Neither count nor remove them.
+            continue;
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
@@ -297,15 +297,89 @@ mod tests {
     }
 
     #[test]
+    fn retired_shaders_survive_cleanup_without_covering_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        let missing = RELEASE_SHADERS[0];
+        for name in &RELEASE_SHADERS[1..] {
+            fs::write(dir.join(name), b"fixture").unwrap();
+        }
+        // This retired mesh no longer has a source in shaders/replace.
+        let retired = ["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"]
+            .map(|ext| dir.join(format!("adc5c689b0552cc2.mesh.{ext}")));
+        for file in &retired {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(!RELEASE_SHADERS.contains(&name));
+            fs::write(file, b"old").unwrap();
+        }
+        let foreign = [
+            dir.join("0123456789abcdef.mesh.cbvs"),
+            dir.join("adc5c689b0552cc2.pixel.dxil"),
+            dir.join("adc5c689b0552cc2.vertex.tuavs"),
+        ];
+        for file in &foreign {
+            fs::write(file, b"foreign").unwrap();
+        }
+        let unrelated = dir.join("adc5c689b0552cc2.mesh.dxil.bak");
+        fs::write(&unrelated, b"keep").unwrap();
+        let audit = audit_shader_replace(&dir);
+        assert_eq!(audit.foreign_files, foreign);
+        assert_eq!(audit.foreign_dxil, 1);
+        assert_eq!(audit.vodka_files, RELEASE_SHADERS.len() - 1);
+
+        clean_shaders(&config, temp.path()).unwrap();
+        assert!(foreign.iter().all(|file| !file.exists()));
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        for file in retired {
+            assert_eq!(fs::read(file).unwrap(), b"old");
+        }
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("1 missing") && check.detail.contains(missing));
+        assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn a_retired_shader_alone_does_not_make_a_custom_pack_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("custom");
+        fs::create_dir(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace = dir.clone();
+        let retired = dir.join("adc5c689b0552cc2.mesh.dxil");
+        fs::write(&retired, b"old").unwrap();
+
+        let check = check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Bad);
+        assert!(check.fix.is_none());
+        clean_shaders(&config, temp.path()).unwrap();
+        assert_eq!(fs::read(retired).unwrap(), b"old");
+
+        let active = RELEASE_SHADERS
+            .iter()
+            .find(|name| name.ends_with(".dxil"))
+            .unwrap();
+        fs::write(dir.join(active), b"fixture").unwrap();
+        assert_eq!(
+            check_shader_replace(&config, temp.path()).status,
+            Status::Ok
+        );
+        assert_eq!(audit_shader_replace(&dir).vodka_files, 1);
+    }
+
+    #[test]
     fn shader_replace_audit_flags_and_removes_foreign_packs() {
         assert!(
-            !SHIPPED_SHADERS.is_empty(),
-            "build.rs should populate SHIPPED_SHADERS"
+            !RELEASE_SHADERS.is_empty(),
+            "build.rs should populate RELEASE_SHADERS"
         );
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
-        let shipped = SHIPPED_SHADERS[0];
+        let shipped = RELEASE_SHADERS[0];
         fs::write(dir.join(shipped), b"vodka").unwrap();
         let unrelated = [
             "vodka.exe",

@@ -368,6 +368,27 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The reflections' two tile lists, for each of the title's three kinds of
+/// reflecting surface: one lists tiles by half-size texel, the other by
+/// pixel.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality level, each from the object its slot
+    /// holds. Traced at the screen's size (global illumination at ultra) the
+    /// reflections need one list, and the second slot gets the first's
+    /// buffer and view.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1279,6 +1300,9 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The reflections' tile lists, which stay one buffer after the level
+    /// that shares them.
+    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1763,6 +1787,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x4FB_0580,
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
+    }),
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).

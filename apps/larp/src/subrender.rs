@@ -751,6 +751,175 @@ mod tests {
         }
     }
 
+    /// Runs `f` as a split part of `epoch` on this thread.
+    fn as_light_part<R>(role: u8, epoch: u64, f: impl FnOnce() -> R) -> R {
+        TLS_LIGHT_ROLE.set(role);
+        TLS_LIGHT_EPOCH.set(epoch);
+        let result = f();
+        TLS_LIGHT_ROLE.set(0);
+        result
+    }
+
+    /// Lets every part of the test go when dropped, waiting now or later, so
+    /// that a failed assertion does not leave a scope joining a parked thread.
+    struct EndsLightWaits;
+
+    impl Drop for EndsLightWaits {
+        fn drop(&mut self) {
+            light_sync_reset(false);
+            light_signal_part_a_done();
+        }
+    }
+
+    fn wait_until_b_parks() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while LIGHT_SYNC.lock().unwrap().waiting[0].is_none() {
+            assert!(std::time::Instant::now() < deadline, "Part B did not wait for Part A / A2");
+            std::thread::yield_now();
+        }
+    }
+
+    /// What `part` returned. Fails if it is still waiting after five seconds.
+    fn finished<T>(part: std::thread::ScopedJoinHandle<'_, T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !part.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the lighting part did not return");
+            std::thread::yield_now();
+        }
+        part.join().unwrap()
+    }
+
+    /// The reflection block of one frame behind the title's bind: only the
+    /// first bind runs the setter.
+    struct ReflectionBlock {
+        gate: crate::hooks::GlobalTableGate,
+        written: AtomicBool,
+        setters: Mutex<Vec<u8>>,
+    }
+
+    impl ReflectionBlock {
+        fn new() -> Self {
+            Self {
+                gate: crate::hooks::GlobalTableGate::new(),
+                written: AtomicBool::new(false),
+                setters: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn bind(&self, role: u8) -> u64 {
+            let written = || self.written.load(Ordering::Acquire);
+            self.gate.bind(REFLECTION_BLOCK, written, || (), || {
+                if !self.written.swap(true, Ordering::AcqRel) {
+                    self.setters.lock().unwrap().push(role);
+                }
+                7
+            })
+        }
+    }
+
+    #[test]
+    fn reflection_block_is_set_once_by_part_a_when_b_skips_the_mirror_and_arrives_first() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        // Part A sets the block in two-way and three-way, A2 in four-way.
+        for (producer, prof) in [(1, false), (1, true), (4, false), (4, true)] {
+            let epoch = light_sync_reset_with(false, true);
+            let block = ReflectionBlock::new();
+            let waited = LIGHT_PROF_REFLECTION_WAIT_US.load(Ordering::Relaxed);
+            let by_b = LIGHT_PROF_REFLECTION_SETTER_B.load(Ordering::Relaxed);
+            std::thread::scope(|scope| {
+                let _ends = EndsLightWaits;
+                // No mirror on screen: B gets here without the wait at 0x15b6207.
+                let b = scope
+                    .spawn(|| as_light_part(2, epoch, || reflection_lighting_in_order(prof, || block.bind(2))));
+                wait_until_b_parks();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                block.bind(producer);
+                light_signal_past_46();
+                assert_eq!(finished(b), 7);
+            });
+            assert_eq!(*block.setters.lock().unwrap(), [producer]);
+            assert_eq!(LIGHT_PROF_REFLECTION_SETTER_B.load(Ordering::Relaxed), by_b);
+            assert_eq!(LIGHT_PROF_REFLECTION_WAIT_US.load(Ordering::Relaxed) > waited, prof);
+        }
+    }
+
+    #[test]
+    fn reflection_wait_ends_when_part_a_exits_without_its_marker_and_counts_only_b_as_the_setter() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let epoch = light_sync_reset_with(false, true);
+        let by_b = || LIGHT_PROF_REFLECTION_SETTER_B.load(Ordering::Relaxed);
+        let before = by_b();
+        let (block, contested) = (ReflectionBlock::new(), ReflectionBlock::new());
+        std::thread::scope(|scope| {
+            let _ends = EndsLightWaits;
+            let pass = || as_light_part(2, epoch, || reflection_lighting_in_order(true, || block.bind(2)));
+            let b = scope.spawn(pass);
+            wait_until_b_parks();
+            // `lpt_exec_task` signals this at any exit, bound or not.
+            light_signal_part_a_done();
+            assert_eq!(finished(b), 7);
+            assert_eq!(by_b(), before + 1);
+            // The block is written now, so a second pass is not another setter.
+            assert_eq!(finished(scope.spawn(pass)), 7);
+            assert_eq!(by_b(), before + 1);
+            // Nor is a pass that finds the block unset and loses it to another thread.
+            let lost = scope.spawn(|| {
+                as_light_part(2, epoch, || {
+                    reflection_lighting_in_order(true, || {
+                        std::thread::scope(|other| other.spawn(|| contested.bind(0)).join().unwrap());
+                        contested.bind(2)
+                    })
+                })
+            });
+            assert_eq!(finished(lost), 7);
+        });
+        assert_eq!(*block.setters.lock().unwrap(), [2]);
+        assert_eq!(*contested.setters.lock().unwrap(), [0]);
+        assert_eq!(by_b(), before + 1);
+    }
+
+    #[test]
+    fn reflection_wait_returns_for_a_stale_epoch() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let pass = |epoch| as_light_part(2, epoch, || reflection_lighting_in_order(false, || 7));
+        let old = light_sync_reset_with(false, true);
+        let epoch = light_sync_reset_with(false, true);
+        std::thread::scope(|scope| {
+            let _ends = EndsLightWaits;
+            // Already stale on arrival, with the new set's marker still to come.
+            assert_eq!(finished(scope.spawn(move || pass(old))), 7);
+            assert!(!PAST_46_FAST.load(Ordering::Acquire));
+            // Made stale while it waits.
+            let b = scope.spawn(move || pass(epoch));
+            wait_until_b_parks();
+            light_sync_reset_with(false, true);
+            assert_eq!(finished(b), 7);
+            assert!(!PAST_46_FAST.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn only_part_b_waits_before_the_reflection_lighting() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let epoch = light_sync_reset_with(false, true);
+        let by_b = LIGHT_PROF_REFLECTION_SETTER_B.load(Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let _ends = EndsLightWaits;
+            // 0 is an unsplit phase. None of these has a signal to wait for here.
+            for role in [0, 1, 3, 4] {
+                for prof in [false, true] {
+                    let part = scope.spawn(move || {
+                        let block = ReflectionBlock::new();
+                        as_light_part(role, epoch, || reflection_lighting_in_order(prof, || block.bind(role)))
+                    });
+                    assert_eq!(finished(part), 7, "role {role}");
+                }
+            }
+            assert!(!PAST_46_FAST.load(Ordering::Acquire));
+        });
+        assert_eq!(LIGHT_PROF_REFLECTION_SETTER_B.load(Ordering::Relaxed), by_b);
+    }
+
     #[test]
     fn mirror_weights_reupload_and_notify_the_consuming_context() {
         extern "system" fn upload(ctx: usize, id: u32, src: *const u8, size: usize) -> usize {
@@ -804,6 +973,7 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49B), 0x0329_8510);
+        assert_eq!(target_of(SITE_LIGHT_62EB), REFLECTION_LIGHTING_RVA);
         assert_eq!(target_of(SITE_LIGHT_63B4), 0x052D_22E0);
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
@@ -2583,6 +2753,7 @@ const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
 const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x015B_6207, expected: [0xE8, 0x04, 0x23, 0xCE, 0x01] };
+const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
@@ -4149,8 +4320,10 @@ fn lighting_prof_enabled() -> bool {
 //   - Part B (`0x49..0x4b`): injected right after Part A/A2 in `run_phases`'s
 //     ring so RAGE 9 allocates adjacent GPU command lists in exact submission
 //     order with native `rage_tex_track` cross-list barrier resolution. Waits
-//     for `PAST_46` before `49b` (`0x15b6207`), signals `PART_B_DONE` at
-//     `0x15b63b4`, and jumps to Epilog (or finishes `0x4e..0x53` in 2-way mode).
+//     for `PAST_46` before `49b` (`0x15b6207`, only with a mirror on screen)
+//     and before the reflection lighting (`0x15b62eb`, always), signals
+//     `PART_B_DONE` at `0x15b63b4`, and jumps to Epilog (or finishes
+//     `0x4e..0x53` in 2-way mode).
 //   - Part C (`0x15b63ab..0x53`): runs `LockRT(1)` + `0x4e..0x53` + Epilog.
 //     In four-way mode it first waits for Part A1's exit (`PART_A1_DONE`,
 //     `LARP_LIGHTING_A1_SYNC`), which unlocked the render targets.
@@ -4436,6 +4609,10 @@ static LIGHT_PROF_B_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_C_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_B_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_C_WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Part B's wait at `0x15b62eb` alone (also part of `LIGHT_PROF_B_WAIT_US`).
+static LIGHT_PROF_REFLECTION_WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Times Part B, not Part A / A2, ran the setter of `REFLECTION_BLOCK`.
+static LIGHT_PROF_REFLECTION_SETTER_B: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// 0 = normal/unsplit, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = Part A2 (4-way)
@@ -5384,6 +5561,48 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     f(a, b, c, d)
 }
 
+/// The global block the lighting phase's reflection passes bind.
+const REFLECTION_BLOCK: usize = 0x2F;
+const REFLECTION_LIGHTING_RVA: usize = 0x0359_A320;
+
+/// Replaces `0x15b62eb: call 0x359a320`, which lights the reflection rays.
+/// It takes no arguments and the title ignores what it returns.
+///
+/// The first bind of a global block in a frame runs the block's setter on the
+/// binding thread's context. For `REFLECTION_BLOCK` the title makes that bind
+/// at `0x358f643` (called from `0x15b5723`, Part A / A2), long before Part B's
+/// first one in `0x359a320`. Part B's wait at `0x15b6207` keeps that order only
+/// with a mirror on screen: `0x15b61f4` jumps past it otherwise. The setter
+/// then could run in the middle of Part B's pass and replace the views bound
+/// there. Part A / A2 signals `PAST_46` after its bind, or when it exits.
+extern "system" fn light_at_62eb() -> u64 {
+    // SAFETY: `base + REFLECTION_LIGHTING_RVA` is the byte-verified target of this call.
+    let f: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + REFLECTION_LIGHTING_RVA) };
+    reflection_lighting_in_order(lighting_prof_enabled(), || f())
+}
+
+/// Runs `run`, in Part B only once Part A / A2 is past its bind of
+/// `REFLECTION_BLOCK`. With `prof`, records the wait and whether `run` set the
+/// block, which the wait is there to prevent.
+#[inline]
+fn reflection_lighting_in_order(prof: bool, run: impl FnOnce() -> u64) -> u64 {
+    if TLS_LIGHT_ROLE.with(Cell::get) != 2 {
+        return run();
+    }
+    if !prof {
+        light_wait_past_46();
+        return run();
+    }
+    let blocked = TLS_B_BLOCKED_US.with(Cell::get);
+    light_wait_past_46();
+    let waited = TLS_B_BLOCKED_US.with(Cell::get).saturating_sub(blocked);
+    LIGHT_PROF_REFLECTION_WAIT_US.fetch_add(waited, Ordering::Relaxed);
+    let (result, sets) = crate::hooks::global_table_sets(REFLECTION_BLOCK, run);
+    LIGHT_PROF_REFLECTION_SETTER_B.fetch_add(u64::from(sets), Ordering::Relaxed);
+    result
+}
+
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
 /// `LARP_LIGHTING_3WAY_SYNC` (default `past46`).
@@ -5950,8 +6169,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                     let c_ms = LIGHT_PROF_C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let wb_ms = LIGHT_PROF_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let wc_ms = LIGHT_PROF_C_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let wr_ms = LIGHT_PROF_REFLECTION_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let setter_b = LIGHT_PROF_REFLECTION_SETTER_B.swap(0, Ordering::Relaxed);
                     tracing::info!(
-                        "LIGHTING_SPLIT_PROF (120fr): partA1={a_ms:.2}ms partA2={a2_ms:.2}ms partB={b_ms:.2}ms(wait={wb_ms:.2}ms) partC={c_ms:.2}ms(wait4e={wc_ms:.2}ms)"
+                        "LIGHTING_SPLIT_PROF (120fr): partA1={a_ms:.2}ms partA2={a2_ms:.2}ms partB={b_ms:.2}ms(wait={wb_ms:.2}ms) partC={c_ms:.2}ms(wait4e={wc_ms:.2}ms) reflection62eb(waitB={wr_ms:.2}ms setterB={setter_b})"
                     );
                 }
             }
@@ -6157,6 +6378,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
+                            (SITE_LIGHT_62EB, call(light_at_62eb as *const () as usize)),
                             (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
                         ],
                     )

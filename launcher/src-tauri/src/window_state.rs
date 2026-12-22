@@ -246,7 +246,7 @@ fn build_windows_webview<T, E: std::fmt::Display>(
 #[cfg(any(windows, test))]
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let digits = hex.trim().strip_prefix('#')?;
-    if digits.len() != 6 || !digits.is_ascii() {
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
@@ -257,34 +257,32 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 
 #[cfg(any(windows, test))]
 fn preset_caption(preset: &str) -> Option<u32> {
-    // palette.ts bg-elevated in Win32 COLORREF order (0x00BBGGRR).
+    // shell.css uses --bg for --frame. Store palette.ts colors in COLORREF order (0x00BBGGRR).
     Some(match preset {
-        "ember" => 0x0010_1214,
-        "obsidian" => 0x0012_1212,
-        "paper" => 0x00fc_fdfd,
-        "vice" => 0x0021_0d14,
-        "ocean" => 0x0029_1b0b,
-        "leonida" => 0x0015_101c,
-        "zinc" => 0x0023_1f1f,
-        "chalk" => 0x00ee_f0f0,
-        "ink" => 0x0008_0808,
+        "ember" => 0x000a_0b0c,
+        "obsidian" => 0x000c_0c0c,
+        "paper" => 0x00f3_f6f7,
+        "vice" => 0x0014_070b,
+        "ocean" => 0x001a_1106,
+        "leonida" => 0x000d_0a12,
+        "zinc" => 0x001b_1818,
+        "chalk" => 0x00e4_e6e6,
+        "ink" => 0x0000_0000,
         _ => return None,
     })
 }
 
 #[cfg(any(windows, test))]
 fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
-    let custom_hex = theme.and_then(|t| {
-        t.colors
-            .get("bg-elevated")
-            .or_else(|| t.colors.get("bg"))
-            .map(String::as_str)
-    });
-    let colorref = custom_hex
-        .and_then(parse_hex_rgb)
-        .map(|(r, g, b)| u32::from_le_bytes([r, g, b, 0]))
-        .or_else(|| theme.and_then(|t| preset_caption(&t.preset)))
-        .unwrap_or(0x0010_1214);
+    let colorref = theme
+        .and_then(|t| {
+            t.colors
+                .get("bg")
+                .and_then(|hex| parse_hex_rgb(hex))
+                .map(|(r, g, b)| u32::from_le_bytes([r, g, b, 0]))
+                .or_else(|| preset_caption(&t.preset))
+        })
+        .unwrap_or(0x000a_0b0c);
     let [r, g, b, _] = colorref.to_le_bytes();
     let luminance = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
     (colorref, luminance < 140.0)
@@ -302,7 +300,10 @@ mod custom_frame {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            },
             Gdi::{
                 GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
                 MonitorFromWindow,
@@ -311,7 +312,8 @@ mod custom_frame {
         UI::{
             Shell::{
                 ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA,
-                DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+                DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SHAppBarMessage,
+                SetWindowSubclass,
             },
             WindowsAndMessaging::*,
         },
@@ -484,6 +486,49 @@ mod custom_frame {
         }
     }
 
+    const FRAME_ID: usize = 1;
+    const NO_CHROME: usize = usize::MAX;
+    const DARK: usize = 1 << 24;
+
+    fn cached_chrome(hwnd: HWND) -> Option<(u32, bool)> {
+        let mut data = NO_CHROME;
+        // SAFETY: query the current subclass on its owning thread, including after reentry.
+        let installed = unsafe { GetWindowSubclass(hwnd, Some(frame), FRAME_ID, Some(&mut data)) };
+        (installed.as_bool() && data != NO_CHROME)
+            .then_some(((data & !DARK) as u32, data & DARK != 0))
+    }
+
+    fn paint_chrome(hwnd: HWND, color: u32, dark: bool) {
+        // Tao leaves narrow non-client strips on all four edges. Paint both
+        // surfaces to match --frame, even when Windows uses a different theme.
+        for (attribute, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
+            (DWMWA_BORDER_COLOR, color),
+            (DWMWA_CAPTION_COLOR, color),
+        ] {
+            // SAFETY: all three values are four bytes. Older Windows versions
+            // can reject individual attributes, so try each independently.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd, attribute, (&raw const value).cast(), size_of_val(&value) as u32,
+                );
+            }
+        }
+    }
+
+    pub(super) fn set_chrome(hwnd: HWND, color: u32, dark: bool) {
+        // Pack the 24-bit COLORREF and dark flag into the subclass reference
+        // data. WM_NCDESTROY removes it with the subclass, without allocation.
+        let data = color as usize | if dark { DARK } else { 0 };
+        // SAFETY: update only an existing custom frame on its owning UI thread.
+        unsafe {
+            if GetWindowSubclass(hwnd, Some(frame), FRAME_ID, None).as_bool() {
+                let _ = SetWindowSubclass(hwnd, Some(frame), FRAME_ID, data);
+            }
+        }
+        paint_chrome(hwnd, color, dark);
+    }
+
     unsafe extern "system" fn frame(
         hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
     ) -> LRESULT {
@@ -512,6 +557,13 @@ mod custom_frame {
             {
                 refit_maximized_window(hwnd);
             }
+            // Let tao and Windows process the notification first. A work-area
+            // change also needs the maximized refit above (#4972).
+            if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED)
+                && let Some((color, dark)) = cached_chrome(hwnd)
+            {
+                paint_chrome(hwnd, color, dark);
+            }
             res
         }
     }
@@ -520,7 +572,7 @@ mod custom_frame {
         // SAFETY: installed on the owning UI thread. The callback holds no
         // borrowed state. Refresh just the frame, without activation or moves.
         unsafe {
-            if !SetWindowSubclass(hwnd, Some(frame), 1, 0).as_bool() {
+            if !SetWindowSubclass(hwnd, Some(frame), FRAME_ID, NO_CHROME).as_bool() {
                 return;
             }
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -665,6 +717,88 @@ mod custom_frame {
     }
 
     #[test]
+    fn hidden_window_restores_chrome_after_system_theme_changes() {
+        use windows::{
+            Win32::{Foundation::E_INVALIDARG, Graphics::Dwm::DwmGetWindowAttribute},
+            core::w,
+        };
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: the guard stays on the thread that created the window.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        // Simulate a reset further down the subclass chain. Repainting before
+        // DefSubclassProc would leave the window with these light attributes.
+        unsafe extern "system" fn reset(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+        ) -> LRESULT {
+            // SAFETY: forward the original message on the owning thread.
+            unsafe {
+                if msg == WM_NCDESTROY {
+                    let _ = RemoveWindowSubclass(hwnd, Some(reset), id);
+                }
+                let result = DefSubclassProc(hwnd, msg, w, l);
+                if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED) {
+                    paint_chrome(hwnd, 0x00ff_ffff, false);
+                }
+                result
+            }
+        }
+
+        // SAFETY: this thread owns the hidden, non-activating tool window.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
+                WS_OVERLAPPEDWINDOW, 20, 20, 640, 480, None, None, None, None,
+            ).unwrap();
+            let _window = HiddenWindow(hwnd);
+            assert!(SetWindowSubclass(hwnd, Some(reset), 1, 0).as_bool());
+            install(hwnd);
+            let color = 0x0033_2211;
+            set_chrome(hwnd, 0x00f3_f6f7, false);
+            set_chrome(hwnd, color, true);
+            for msg in [WM_SETTINGCHANGE, WM_THEMECHANGED, WM_DWMCOLORIZATIONCOLORCHANGED] {
+                let _ = SendMessageW(hwnd, msg, None, None);
+                assert_eq!(cached_chrome(hwnd), Some((color, true)));
+                for (attr, expected) in [
+                    (DWMWA_BORDER_COLOR, color),
+                    (DWMWA_CAPTION_COLOR, color),
+                    (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+                ] {
+                    let mut actual = 0u32;
+                    // Some Windows 11 builds accept border and caption color writes
+                    // but reject readback with E_INVALIDARG. Check cached state above.
+                    match DwmGetWindowAttribute(
+                        hwnd, attr, (&raw mut actual).cast(), size_of::<u32>() as u32,
+                    ) {
+                        Ok(()) => assert_eq!(actual, expected, "msg={msg:#x}, attr={attr:?}"),
+                        Err(e) => {
+                            assert_eq!(e.code(), E_INVALIDARG, "{attr:?}: {e}");
+                            if msg == WM_SETTINGCHANGE {
+                                let write = DwmSetWindowAttribute(
+                                    hwnd, attr, (&raw const expected).cast(), size_of::<u32>() as u32,
+                                );
+                                eprintln!("DWM {attr:?} readback unavailable, write: {write:?}");
+                                if let Err(e) = write {
+                                    // Windows 10 also lacks the color setters.
+                                    assert_eq!(e.code(), E_INVALIDARG, "{attr:?}: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(!IsWindowVisible(hwnd).as_bool());
+            }
+        }
+    }
+
+    #[test]
     fn hidden_window_refits_on_work_area_and_display_changes_only_when_maximized() {
         use windows::core::w;
         // SAFETY: hidden tool windows owned by this thread, never activated or shown.
@@ -787,42 +921,20 @@ mod custom_frame {
 #[cfg(windows)]
 fn apply_windows_chrome(window: &Window, theme: Option<&Theme>) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DwmSetWindowAttribute,
-    };
 
-    let Ok(hwnd) = window.hwnd() else { return };
-    let hwnd = HWND(hwnd.0);
-    // Remove Windows 11's accent-colored 1px DWM outline on left/right/bottom
-    // (DWMWA_BORDER_COLOR = NONE) and paint the 1-2px non-client top inset that
-    // tao reserves on Windows 11 in the active theme's top background color
-    // (DWMWA_CAPTION_COLOR) so the Windows accent color never appears at the top.
-    // Safely ignored on Windows 10.
-    let none: u32 = DWMWA_COLOR_NONE;
-    let (caption_color, is_dark) = caption_colorref_and_dark(theme);
-    let dark: u32 = u32::from(is_dark);
-    // SAFETY: valid top-level HWND for `window` and matching 4-byte attribute values.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const none).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&raw const caption_color).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of::<u32>() as u32,
-        );
-    }
+    let (color, dark) = caption_colorref_and_dark(theme);
+    let frame_window = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        // Pin tao's preferred theme so WM_SETTINGCHANGE won't follow Windows.
+        let _ = frame_window.set_theme(Some(if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }));
+        if let Ok(hwnd) = frame_window.hwnd() {
+            custom_frame::set_chrome(HWND(hwnd.0), color, dark);
+        }
+    });
 }
 
 pub fn sync_windows_chrome(app: &AppHandle, theme: &Theme) {
@@ -1231,15 +1343,15 @@ mod tests {
     #[test]
     fn every_palette_has_an_explicit_windows_caption() {
         for (preset, [r, g, b], dark) in [
-            ("ember", [0x14, 0x12, 0x10], true),
-            ("obsidian", [0x12, 0x12, 0x12], true),
-            ("paper", [0xfd, 0xfd, 0xfc], false),
-            ("vice", [0x14, 0x0d, 0x21], true),
-            ("ocean", [0x0b, 0x1b, 0x29], true),
-            ("leonida", [0x1c, 0x10, 0x15], true),
-            ("zinc", [0x1f, 0x1f, 0x23], true),
-            ("chalk", [0xf0, 0xf0, 0xee], false),
-            ("ink", [0x08, 0x08, 0x08], true),
+            ("ember", [0x0c, 0x0b, 0x0a], true),
+            ("obsidian", [0x0c, 0x0c, 0x0c], true),
+            ("paper", [0xf7, 0xf6, 0xf3], false),
+            ("vice", [0x0b, 0x07, 0x14], true),
+            ("ocean", [0x06, 0x11, 0x1a], true),
+            ("leonida", [0x12, 0x0a, 0x0d], true),
+            ("zinc", [0x18, 0x18, 0x1b], true),
+            ("chalk", [0xe6, 0xe6, 0xe4], false),
+            ("ink", [0x00, 0x00, 0x00], true),
         ] {
             let expected = u32::from_le_bytes([r, g, b, 0]);
             assert_eq!(preset_caption(preset), Some(expected), "{preset}");
@@ -1256,15 +1368,19 @@ mod tests {
     }
 
     #[test]
-    fn windows_caption_color_matches_theme_top_surface_in_bgr_order() {
-        assert_eq!(caption_colorref_and_dark(None), (0x0010_1214, true));
-        let paper = Theme {
+    fn windows_frame_uses_valid_bg_or_preset_regardless_of_panel_color() {
+        assert_eq!(caption_colorref_and_dark(None), (0x000a_0b0c, true));
+        let mut custom = Theme {
             preset: "paper".into(),
             colors: Default::default(),
         };
-        assert_eq!(caption_colorref_and_dark(Some(&paper)), (0x00FC_FDFD, false));
-        let mut custom = Theme::default();
         custom.colors.insert("bg-elevated".into(), "#112233".into());
-        assert_eq!(caption_colorref_and_dark(Some(&custom)), (0x0033_2211, true));
+        assert_eq!(caption_colorref_and_dark(Some(&custom)), (0x00f3_f6f7, false));
+        custom.colors.insert("bg".into(), " #1a2B3c ".into());
+        assert_eq!(caption_colorref_and_dark(Some(&custom)), (0x003c_2b1a, true));
+        for invalid in ["invalid", "#+12233"] {
+            custom.colors.insert("bg".into(), invalid.into());
+            assert_eq!(caption_colorref_and_dark(Some(&custom)), (0x00f3_f6f7, false));
+        }
     }
 }

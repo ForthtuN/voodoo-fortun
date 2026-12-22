@@ -75,6 +75,19 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower this if you run out of VRAM. Each step halves texture resolution.',
     impact: { VRAM: 3 },
   },
+  texture_sharpness: {
+    label: 'Texture sharpness',
+    description: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  },
+  anisotropic_filtering: {
+    label: '16x anisotropic filtering',
+    description: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
+  },
+  full_reflections: {
+    label: 'Full-detail reflections',
+    description: 'Reflections in water and glass look sharper. Costs some FPS.',
+    impact: { GPU: 2 },
+  },
   draw_scale: {
     label: 'Draw distance',
     description:

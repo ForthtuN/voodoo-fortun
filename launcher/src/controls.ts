@@ -273,7 +273,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'DLSS model preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
@@ -531,7 +531,7 @@ export const postfxFields: string[] = [
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'draw_scale', 'crowd_density', 'traffic_density']
 
 export const neuralRenderingFields = [
   'neural_rendering',
@@ -625,6 +625,9 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
+  texture_sharpness: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  anisotropic_filtering: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
+  full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
@@ -674,6 +677,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
+  full_reflections: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
 }
@@ -797,6 +801,15 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: 'Half' },
     { value: '2 levels down', label: 'Quarter' },
+  ],
+  texture_sharpness: [
+    { value: 'default', label: 'Sharp', matches: ['default', 'sharp'] },
+    { value: 'soft', label: 'Soft' },
+    { value: 'off', label: 'Off' },
+  ],
+  anisotropic_filtering: [
+    { value: 'default', label: 'On', matches: ['default', 'on'] },
+    { value: 'off', label: 'Off' },
   ],
   taa: [
     { value: 'default', label: 'Auto' },

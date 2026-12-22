@@ -21913,6 +21913,17 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+// The app supplies the loader callback. Only sample it on a hitch, so
+// these are totals since the previous hitch, across all waiting threads.
+static FRAME_BATCH_STATS: OnceLock<fn() -> (u64, u64)> = OnceLock::new();
+
+impl crate::device::Device {
+    /// Register the process-wide frame batch recovery count and wait (us).
+    pub fn on_frame_batch_stats(take: fn() -> (u64, u64)) {
+        let _ = FRAME_BATCH_STATS.set(take);
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -22038,6 +22049,7 @@ impl Meter {
                 paced_us,
             });
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+                let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 let relay_ms = |why: usize| h_us[HITCH_RELAY_BASE + why] as f64 / 1e3;
@@ -22073,6 +22085,8 @@ impl Meter {
                     card_copies = frame_card_copies,
                     card_barriers = frame_card_barriers,
                     making = crate::pipeline::making(),
+                    batch_recovers = (recovers != 0).then_some(recovers),
+                    batch_wait_ms = (wait_us != 0).then_some(wait_us as f64 / 1e3),
                     "hitch: frame interval exceeded threshold"
                 );
                 if let Some(sample) = detail {

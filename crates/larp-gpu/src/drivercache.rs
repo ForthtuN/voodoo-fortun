@@ -9,6 +9,7 @@ use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
+const LARGE_VIEW: usize = 1 << 30;
 
 // Advisory only. The pipeline queue always has its own deadline and never
 // waits for this idle thread to finish or assumes a trim freed any RAM.
@@ -271,25 +272,41 @@ fn cache_dir() -> Option<std::path::PathBuf> {
 
 // read_dir follows the same directory junction as final_nt_path. Its NT
 // device name is for matching mapped views, not a Win32 directory path.
-// Count only top-level files, without opening their contents. An incomplete
-// estimate must not authorize a potentially expensive probe.
-fn cache_bytes(dir: &std::path::Path) -> Option<u64> {
+// Count only top-level files, without opening their contents.
+fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     };
-    let mut bytes = 0u64;
+    let mut files = Vec::new();
     for (i, entry) in entries.enumerate() {
         if i >= 65_536 {
             return None;
         }
-        let metadata = entry.ok()?.metadata().ok()?;
+        let entry = entry.ok()?;
+        let metadata = entry.metadata().ok()?;
         if metadata.is_file() {
-            bytes = bytes.checked_add(metadata.len())?;
+            files.push((entry.file_name().into_string().ok()?, metadata.len()));
         }
     }
-    Some(bytes)
+    Some(files)
+}
+
+fn cache_bytes(dir: &std::path::Path) -> Option<u64> {
+    cache_inventory(dir)?.into_iter().try_fold(0u64, |sum, (_, size)| sum.checked_add(size))
+}
+
+// A junction changes the NT path prefix (#3816). Match each disk file
+// against the leaf names of all its mappings, including partial views.
+fn unmapped_large_bytes(files: &[(String, u64)], views: &[CacheView]) -> u64 {
+    files.iter()
+        .filter(|(name, size)| {
+            *size >= LARGE_VIEW as u64 && !views.iter().any(|view| {
+                view.path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
+            })
+        })
+        .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,21 +441,37 @@ static STATE: Mutex<TrimState> = Mutex::new(TrimState { done: Vec::new(), allow_
 enum WarmAction {
     Skip,
     Probe,
+    ProbeMapped,
     Clamp,
+    ClampOnWorkers,
     Trim,
 }
 
 impl TrimState {
-    fn begin_warm(&mut self, mode: WarmMode, views: &[CacheView], has_headroom: impl FnOnce() -> bool) -> WarmAction {
+    fn begin_warm(
+        &mut self,
+        mode: WarmMode,
+        views: &[CacheView],
+        unmapped: Option<u64>,
+        has_headroom: impl FnOnce(Option<u64>) -> bool,
+    ) -> WarmAction {
         // Off still permits trimming existing views. Do not enable inline
         // compiles until all requested startup work has succeeded.
         self.allow_inline = false;
         match mode {
             WarmMode::On => WarmAction::Probe,
             WarmMode::Off if !needs_probe(views) => WarmAction::Trim,
-            WarmMode::Auto if !needs_probe(views) => WarmAction::Clamp,
-            WarmMode::Auto if has_headroom() => WarmAction::Probe,
-            _ => WarmAction::Skip,
+            WarmMode::Off => WarmAction::Skip,
+            WarmMode::Auto if needs_probe(views) => {
+                if has_headroom(None) { WarmAction::Probe } else { WarmAction::Skip }
+            }
+            WarmMode::Auto => match unmapped {
+                Some(0) => WarmAction::Clamp,
+                None => WarmAction::ProbeMapped,
+                Some(bytes) => {
+                    if has_headroom(Some(bytes)) { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers }
+                }
+            },
         }
     }
 
@@ -472,7 +505,7 @@ impl Drop for ProbeGuard<'_> {
 }
 
 fn needs_probe(views: &[CacheView]) -> bool {
-    !views.iter().any(|v| v.len >= 1 << 30)
+    !views.iter().any(|v| v.len >= LARGE_VIEW)
 }
 
 /// Whether the thread trims before its first wait. Explicit intervals and
@@ -556,20 +589,16 @@ fn wait_for_probe(
 
 fn probe(
     guard: ProbeGuard<'static>,
-    forced: bool,
-    warm_clamp: impl FnOnce() -> bool + Send + 'static,
+    warm: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<(), &'static str> {
     use std::sync::mpsc::RecvTimeoutError;
     let (send, recv) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("larp-cache-probe".into()).spawn(move || {
-        // @fromthemoonx (#4984): even with a large DXCache view mapped,
-        // creating the indirect clamp can page in a second file. Keep both
-        // operations under one deadline and trim guard. On a mapped auto
-        // start, reuse the real clamp without forcing a fresh shader.
-        let probe_ok = !forced || compile_probe().is_ok();
-        let clamp_ok = warm_clamp();
+        // @fromthemoonx (#4984, f2a1943e): keep both driver calls under
+        // one deadline and trim guard.
+        let ok = warm();
         drop(guard);
-        let _ = send.send(probe_ok && clamp_ok);
+        let _ = send.send(ok);
     });
     let worker = worker.map_err(|_| "spawn failed")?;
     // Mapping the file precedes the driver's CRC walk. Keep the render
@@ -591,22 +620,39 @@ fn probe(
     }
 }
 
+// @fromthemoonx (15df36d1): after the first launch the cached clamp
+// may no longer trigger the driver's mapping of a second cache file.
+fn startup_shaders(probe: impl FnOnce() -> bool, clamp: impl FnOnce() -> bool) -> bool {
+    let probe_ok = probe();
+    let clamp_ok = clamp();
+    clamp_ok && probe_ok
+}
+
 pub(crate) fn warm_at_startup(warm_clamp: impl FnOnce() -> bool + Send + 'static) {
     let mode = WarmMode::parse(std::env::var("LARP_DRIVER_CACHE_WARM").ok().as_deref());
-    if warm_views(mode, find, startup_headroom, warm_clamp, |view| take_out(view, || {})) {
+    if warm_views(
+        mode,
+        find,
+        || cache_inventory(&cache_dir()?),
+        startup_headroom,
+        || compile_probe().is_ok(),
+        warm_clamp,
+        |view| take_out(view, || {}),
+    ) {
         crate::pipeline::memory_freed();
     }
 }
 
-fn startup_headroom() -> bool {
-    let cache = cache_dir().and_then(|dir| cache_bytes(&dir));
+fn startup_headroom(bytes_override: Option<u64>) -> bool {
+    let cache = bytes_override.or_else(|| cache_dir().and_then(|dir| cache_bytes(&dir)));
     let available = crate::host::available_physical_ram();
     if fits_in_ram(available, cache) {
         return true;
     }
     let mb = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| (n >> 20).to_string());
     tracing::info!(
-        status = "skipped_low_ram", avail_phys_mb = %mb(available), cache_mb = %mb(cache),
+        status = if bytes_override.is_some() { "second_file_low_ram" } else { "skipped_low_ram" },
+        avail_phys_mb = %mb(available), cache_mb = %mb(cache), unmapped_mb = bytes_override.map(|n| n >> 20),
         margin_mb = RAM_MARGIN >> 20,
         "driver shader cache: insufficient or unknown RAM headroom, keeping compiles on workers"
     );
@@ -617,7 +663,9 @@ fn startup_headroom() -> bool {
 fn warm_views(
     mode: WarmMode,
     mut scan: impl FnMut() -> Vec<CacheView>,
-    has_headroom: impl FnOnce() -> bool,
+    inventory: impl FnOnce() -> Option<Vec<(String, u64)>>,
+    has_headroom: impl FnOnce(Option<u64>) -> bool,
+    compile: impl FnOnce() -> bool + Send + 'static,
     warm_clamp: impl FnOnce() -> bool + Send + 'static,
     trim: impl FnMut(&CacheView) -> u64,
 ) -> bool {
@@ -627,21 +675,39 @@ fn warm_views(
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut views = scan();
-    let action = state.begin_warm(mode, &views, has_headroom);
+    let unmapped = if mode == WarmMode::Auto && !needs_probe(&views) {
+        let files = inventory();
+        if files.is_none() {
+            tracing::info!(inventory = "unknown", "driver shader cache: probing with a view mapped");
+        }
+        files.map(|files| unmapped_large_bytes(&files, &views))
+    } else {
+        None
+    };
+    let action = state.begin_warm(mode, &views, unmapped, has_headroom);
     if action == WarmAction::Skip {
         return false;
     }
-    let forced = action == WarmAction::Probe;
-    let status = if matches!(action, WarmAction::Probe | WarmAction::Clamp) {
+    let run_probe = matches!(action, WarmAction::Probe | WarmAction::ProbeMapped);
+    let status = if action == WarmAction::Trim {
+        "already mapped"
+    } else {
         let guard = ProbeGuard::begin(&PROBING);
         drop(state);
-        let result = probe(guard, forced, warm_clamp);
+        let before = Instant::now();
+        let result = probe(guard, move || startup_shaders(|| !run_probe || compile(), warm_clamp));
+        let elapsed = before.elapsed();
         state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = views;
         views = scan();
-        state.allow_inline = result.is_ok();
-        result.err().unwrap_or(if forced { "compiled" } else { "clamp warmed" })
-    } else {
-        "already mapped"
+        if run_probe && elapsed > Duration::from_secs(10) && views.iter().any(|v| !previous.contains(v)) {
+            tracing::info!(
+                elapsed_ms = elapsed.as_millis(),
+                "driver shader cache: mapping new views can cost this time on every launch. Clearing NVIDIA's shader cache removes duplicate files."
+            );
+        }
+        state.allow_inline = result.is_ok() && action != WarmAction::ClampOnWorkers;
+        result.err().unwrap_or(if run_probe { "compiled" } else { "clamp warmed" })
     };
     let done = &mut state.done;
     done.retain(|view| views.contains(view));
@@ -649,7 +715,8 @@ fn warm_views(
     let skipped = trim_views(done, &fresh, false, trim);
     let mapped = state.publish_warm();
     tracing::info!(
-        forced, status, views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
+        probe = run_probe, unmapped_mb = unmapped.map(|n| n >> 20), status,
+        views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
         skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
     );
@@ -1158,19 +1225,53 @@ mod tests {
     }
 
     #[test]
-    fn auto_warms_only_the_clamp_for_a_mapped_cache_without_forcing_a_probe() {
-        let mut state = TrimState { done: Vec::new(), allow_inline: false };
-        let views = [cache_view(1 << 30)];
-        let no_check = || panic!("unexpected RAM check");
-        assert_eq!(state.begin_warm(WarmMode::Auto, &views, no_check), WarmAction::Clamp);
+    fn unmapped_large_files_match_nt_leaf_names_across_junctions() {
+        let large = LARGE_VIEW as u64;
+        let files = vec![
+            ("a.NVPH".to_owned(), large),
+            ("B.nvph".to_owned(), 2 * large),
+            ("c.nvph".to_owned(), large - 1),
+        ];
+        let first = CacheView {
+            path: r"\Device\HarddiskVolume1\NVIDIA\DXCache\A.nvph".into(),
+            ..cache_view(LARGE_VIEW)
+        };
+        let duplicate = CacheView { base: 2 * LARGE_VIEW, ..first.clone() };
+        let relocated = CacheView {
+            path: r"\Device\HarddiskVolume2\relocated\b.NVPH".into(),
+            ..cache_view(LARGE_VIEW)
+        };
+        assert_eq!(unmapped_large_bytes(&files, &[]), 3 * large);
+        assert_eq!(unmapped_large_bytes(&files, &[first.clone(), duplicate]), 2 * large);
+        assert_eq!(unmapped_large_bytes(&files, &[first, relocated]), 0);
+    }
+
+    #[test]
+    fn startup_actions_check_only_the_ram_needed_for_the_probe() {
+        let mut state = TrimState { done: Vec::new(), allow_inline: true };
+        let views = [cache_view(LARGE_VIEW)];
+        let no_check = |_| panic!("unexpected RAM check");
+        let remaining = Some(2u64 << 30);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, Some(0), no_check), WarmAction::Clamp);
         assert!(!state.allow_inline);
-        assert_eq!(state.begin_warm(WarmMode::Off, &views, no_check), WarmAction::Trim);
-        assert!(!state.allow_inline);
-        assert_eq!(state.begin_warm(WarmMode::Off, &[], no_check), WarmAction::Skip);
-        assert_eq!(state.begin_warm(WarmMode::On, &views, no_check), WarmAction::Probe);
-        assert_eq!(state.begin_warm(WarmMode::Auto, &[], || false), WarmAction::Skip);
-        assert!(!state.allow_inline);
-        assert_eq!(state.begin_warm(WarmMode::Auto, &[], || true), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::Off, &views, None, no_check), WarmAction::Trim);
+        assert_eq!(state.begin_warm(WarmMode::Off, &[], None, no_check), WarmAction::Skip);
+        assert_eq!(state.begin_warm(WarmMode::On, &views, remaining, no_check), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::On, &[], None, no_check), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, None, no_check), WarmAction::ProbeMapped);
+        for fits in [false, true] {
+            let action = state.begin_warm(WarmMode::Auto, &[], remaining, |bytes| {
+                assert_eq!(bytes, None);
+                fits
+            });
+            assert_eq!(action, if fits { WarmAction::Probe } else { WarmAction::Skip });
+            let action = state.begin_warm(WarmMode::Auto, &views, remaining, |bytes| {
+                assert_eq!(bytes, remaining);
+                fits
+            });
+            assert_eq!(action, if fits { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers });
+            assert!(!state.allow_inline);
+        }
     }
 
     #[test]
@@ -1225,21 +1326,36 @@ mod tests {
     }
 
     #[test]
-    fn disabled_and_low_ram_starts_skip_the_clamp() {
+    fn disabled_and_low_ram_starts_leave_the_clamp_to_the_startup_hold() {
         let _serial = STARTUP_TEST.lock().unwrap();
         let off = WarmMode::parse(Some("0"));
         // A panic on the probe worker would be reported as a failed compile.
         // Observe any unexpected call on the test thread instead.
         static CALLED: AtomicBool = AtomicBool::new(false);
-        let clamp = || CALLED.swap(true, Ordering::Relaxed);
+        let unexpected = || CALLED.swap(true, Ordering::Relaxed);
         let no_trim = |_: &CacheView| panic!("unexpected trim");
-        assert!(!warm_views(off, Vec::new, || panic!(), clamp, no_trim));
-        assert!(!warm_views(WarmMode::Auto, Vec::new, || false, clamp, no_trim));
+        let no_files = || panic!("unexpected inventory");
+        assert!(!warm_views(off, Vec::new, no_files, |_| panic!(), unexpected, unexpected, no_trim));
+        assert!(!warm_views(WarmMode::Auto, Vec::new, no_files, |_| false, unexpected, unexpected, no_trim));
         // Off still trims existing mappings without opening the inline gate.
-        assert!(warm_views(off, || vec![cache_view(1 << 30)], || panic!(), clamp, |_| 0));
+        assert!(warm_views(off, || vec![cache_view(LARGE_VIEW)], no_files, |_| panic!(), unexpected, unexpected, |_| 0));
         assert!(!CALLED.load(Ordering::Relaxed));
         assert!(!warm_mapped());
         lock_for_trim().unwrap().done.clear();
+    }
+
+    #[test]
+    fn startup_compiles_a_new_shader_and_the_clamp() {
+        use std::cell::Cell;
+        for (probe, clamp) in [(true, true), (true, false), (false, true), (false, false)] {
+            let ran = Cell::new((0, 0));
+            let ok = startup_shaders(
+                || { ran.set((ran.get().0 + 1, ran.get().1)); probe },
+                || { ran.set((ran.get().0, ran.get().1 + 1)); clamp },
+            );
+            assert_eq!(ran.get(), (1, 1), "a failed probe must not leave the clamp to the world");
+            assert_eq!(ok, probe && clamp);
+        }
     }
 
     #[test]
@@ -1263,7 +1379,9 @@ mod tests {
                     vec![first.clone()]
                 }
             },
-            || panic!("already mapped"),
+            || Some(Vec::new()),
+            |_| panic!("already mapped"),
+            || panic!("all files mapped"),
             move || {
                 assert_ne!(std::thread::current().id(), caller);
                 assert!(STATE.try_lock().is_ok(), "no trim lock across driver calls");
@@ -1288,9 +1406,73 @@ mod tests {
     }
 
     #[test]
+    fn mapped_auto_probes_a_second_file_only_with_headroom_and_keeps_low_ram_on_workers() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        for fits in [false, true] {
+            let probed = std::sync::Arc::new(AtomicBool::new(false));
+            let compiled = probed.clone();
+            let clamped = std::sync::Arc::new(AtomicBool::new(false));
+            let warmed = clamped.clone();
+            let mut scans = 0;
+            let mut trimmed = Vec::new();
+            let changed = warm_views(
+                WarmMode::Auto,
+                || {
+                    scans += 1;
+                    let mut views = vec![cache_view(LARGE_VIEW)];
+                    if clamped.load(Ordering::Acquire) {
+                        views.push(cache_view(2 * LARGE_VIEW));
+                    }
+                    views
+                },
+                || Some(vec![("other.nvph".into(), 2 << 30)]),
+                |bytes| {
+                    assert_eq!(bytes, Some(2 << 30));
+                    fits
+                },
+                move || {
+                    compiled.store(true, Ordering::Release);
+                    true
+                },
+                move || {
+                    assert!(is_probing());
+                    assert!(lock_for_trim().is_none());
+                    warmed.store(true, Ordering::Release);
+                    true
+                },
+                |view| {
+                    assert!(!is_probing());
+                    trimmed.push(view.len);
+                    0
+                },
+            );
+            assert!(changed);
+            assert_eq!(scans, 2);
+            assert!(clamped.load(Ordering::Acquire));
+            assert_eq!(probed.load(Ordering::Acquire), fits);
+            assert!(!is_probing());
+            assert_eq!(trimmed, [LARGE_VIEW, 2 * LARGE_VIEW]);
+            let mut state = lock_for_trim().unwrap();
+            assert_eq!(state.allow_inline, fits);
+            assert_eq!(state.publish_warm(), fits);
+            state.done.clear();
+            state.allow_inline = false;
+            assert!(!state.publish_warm());
+        }
+    }
+
+    #[test]
     fn failed_clamp_restores_trims_and_keeps_inline_compiles_disabled() {
         let _serial = STARTUP_TEST.lock().unwrap();
-        assert!(warm_views(WarmMode::Auto, || vec![cache_view(1 << 30)], || panic!(), || false, |_| 0));
+        assert!(warm_views(
+            WarmMode::Auto,
+            || vec![cache_view(LARGE_VIEW)],
+            || Some(Vec::new()),
+            |_| panic!(),
+            || panic!(),
+            || false,
+            |_| 0,
+        ));
         let mut state = lock_for_trim().unwrap();
         assert!(!state.publish_warm());
         state.done.clear();

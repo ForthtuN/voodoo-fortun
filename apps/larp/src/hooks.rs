@@ -1451,7 +1451,7 @@ static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 
 #[repr(align(64))]
 struct BlockGate(std::sync::RwLock<()>);
 
-struct GlobalTableGate {
+pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
@@ -1462,10 +1462,12 @@ static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 thread_local! {
     /// Stripes this setter already holds exclusively, including its parents.
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The block [`global_table_sets`] watches here, and its writes so far.
+    static GLOBAL_TABLE_SETS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
 }
 
 impl GlobalTableGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
             blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
@@ -1473,7 +1475,7 @@ impl GlobalTableGate {
     }
 
     #[inline]
-    fn bind<D, R>(
+    pub(crate) fn bind<D, R>(
         &self,
         index: usize,
         written: impl Fn() -> bool,
@@ -1509,6 +1511,10 @@ impl GlobalTableGate {
         }
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
         let drained = writer.as_ref().map(|_| drain());
+        let (watched, sets) = GLOBAL_TABLE_SETS.get();
+        if watched == index {
+            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        }
         GLOBAL_TABLE_INSIDE.set(inside | bit);
         let result = bind();
         GLOBAL_TABLE_INSIDE.set(inside);
@@ -1517,6 +1523,15 @@ impl GlobalTableGate {
         drop(writer);
         result
     }
+}
+
+/// Runs `run` and counts how often this thread wrote global block `index`'s
+/// table in it. For profiling. With only one bind function hooked, every
+/// bind counts.
+pub(crate) fn global_table_sets<R>(index: usize, run: impl FnOnce() -> R) -> (R, u32) {
+    let outer = GLOBAL_TABLE_SETS.replace((index, 0));
+    let result = run();
+    (result, GLOBAL_TABLE_SETS.replace(outer).1)
 }
 
 /// First bind rewrites the shared table. A concurrent rewrite can briefly
@@ -2401,6 +2416,143 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
             tracing::debug!("hook: desc_view_pool_free at title+{:#x} (freed view slots, held back from the pool)", f.rva);
         }
         Err(e) => tracing::warn!("hook: desc_view_pool_free at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+/// The setup of the title's reflections as it was.
+static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+/// The addresses of the reflections' tile list slots, first list and second.
+static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+/// The second list's own objects while its slots hold the first list's.
+static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; larp_game::hooks::ReflectionTiles::KINDS] }; 2];
+
+type TileSlots = [AtomicUsize; larp_game::hooks::ReflectionTiles::KINDS];
+
+/// Runs `setup` with the slots of `second` that hold the object of the same
+/// slot of `first` given back what they held before that, or nothing. An
+/// object of its own that `setup` leaves for the first list's goes to `own`.
+/// How many slots were shared.
+fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
+    let each = || lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own));
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Ordering::Relaxed);
+        object != 0 && object == a.load(Ordering::Relaxed)
+    };
+    let mut shared = 0;
+    for ((a, b), own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
+    setup();
+    for (((a, b), own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Ordering::Relaxed);
+        }
+    }
+    shared
+}
+
+/// The title makes each tile list from the object its slot holds. A second
+/// list that shared the first one's at the last level would be made from it
+/// too: one buffer for both, or the first list's released under it. At a
+/// level that needs both the passes then read tiles of the other list. So the
+/// second list gets its own object back first. Called by the frame reset and
+/// once by the title's start.
+extern "system" fn reflection_setup(reset: *const c_void) {
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
+    let Some(slots) = REFLECTION_TILES.get() else { return original(reset) };
+    // SAFETY: aligned pointer slots in the title's data, `KINDS` of each (the table is for this
+    // image). Nothing draws while the setup, which writes them itself, runs.
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    let shared = with_own_tiles(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!("reflections: {shared} shared tile list slots separated");
+    }
+}
+
+/// Detours the setup of the reflections in the image at `base`, if it is a
+/// build we have it for. Call before the title runs.
+pub fn reflection_tiles(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
+    let Some(tiles) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_tiles) else {
+        tracing::warn!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
+        return;
+    };
+    let _ = REFLECTION_TILES.set(tiles.slots.map(|(first, second)| (base + first, base + second)));
+    let f = tiles.setup;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_setup as *const () as usize, &REFLECTION_SETUP) } {
+        Ok(()) => tracing::debug!("hook: the reflections' setup at title+{:#x} (tile lists)", f.rva),
+        Err(e) => tracing::warn!("hook: the reflections' setup at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod reflection_tile_tests {
+    use super::*;
+
+    /// The title's setup: each list from the object in its slot, or from a
+    /// new one; at the screen's size the second slots get the first's.
+    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            // Another reset at the same level.
+            assert_eq!(run(true), 3);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), 3);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
+        }
+        // No object was made or lost on the way.
+        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
+    }
+
+    #[test]
+    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn the_slots_are_four_sets_apart() {
+        let t = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.reflection_tiles)
+            .expect("the build's entry");
+        let mut sets = t.slots.map(|(a, b)| [a, b]).concat();
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= larp_game::hooks::ReflectionTiles::KINDS * 8));
     }
 }
 

@@ -2308,29 +2308,40 @@ impl PhasePreloads {
 static PHASE_PRELOADS: PhasePreloads = PhasePreloads(AtomicUsize::new(0));
 static WARMING_CACHE: AtomicBool = AtomicBool::new(false);
 
+// The render-phase fence has cleared AT_PHASES and the queue can be
+// empty. Keep feeding through the first clamp creation on every schedule.
+fn startup_hold(adaptive: bool, warm: impl FnOnce(), clamp: impl FnOnce()) {
+    struct Warming;
+    impl Drop for Warming {
+        fn drop(&mut self) {
+            WARMING_CACHE.store(false, Ordering::Relaxed);
+        }
+    }
+    feeder();
+    WARMING_CACHE.store(true, Ordering::Relaxed);
+    let _warming = Warming;
+    if adaptive {
+        warm();
+    }
+    // The clamp's OnceLock also covers a successful warm on the probe worker.
+    clamp();
+}
+
 /// Include both the title's creation calls and the subsequent host wait in
 /// the first cache check, even if the initial menu queue drained earlier.
 pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
     PHASE_PRELOADS.during(|| {
         let result = create_and_wait();
-        if drivercache::adaptive() {
-            static WARM: std::sync::Once = std::sync::Once::new();
-            WARM.call_once(|| {
-                struct Warming;
-                impl Drop for Warming {
-                    fn drop(&mut self) {
-                        WARMING_CACHE.store(false, Ordering::Relaxed);
-                    }
-                }
-                // The render-phase fence has cleared AT_PHASES and the
-                // queue can be empty. Keep feeding through the cache scan
-                // and the first creation of the indirect clamp.
-                feeder();
-                WARMING_CACHE.store(true, Ordering::Relaxed);
-                let _warming = Warming;
-                drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some());
-            });
-        }
+        static WARM: std::sync::Once = std::sync::Once::new();
+        WARM.call_once(|| {
+            startup_hold(
+                drivercache::adaptive(),
+                || drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some()),
+                || {
+                    let _ = crate::indirect::own_pipeline();
+                },
+            );
+        });
         result
     })
 }
@@ -4321,6 +4332,40 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_hold_covers_the_clamp_with_trim_disabled_or_warm_skipped_or_completed() {
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+
+        for (adaptive, warm_clamp) in [(false, false), (true, false), (true, true)] {
+            let pipeline = OnceLock::new();
+            let creations = Cell::new(0);
+            let calls = Cell::new(0);
+            let warmed = Cell::new(false);
+            let clamp = || {
+                assert!(WARMING_CACHE.load(Ordering::Relaxed));
+                calls.set(calls.get() + 1);
+                pipeline.get_or_init(|| creations.set(creations.get() + 1));
+            };
+            startup_hold(
+                adaptive,
+                || {
+                    assert!(WARMING_CACHE.load(Ordering::Relaxed));
+                    assert_eq!(calls.get(), 0);
+                    warmed.set(true);
+                    if warm_clamp {
+                        clamp();
+                    }
+                },
+                clamp,
+            );
+            assert_eq!(warmed.get(), adaptive);
+            assert_eq!(calls.get(), if warm_clamp { 2 } else { 1 });
+            assert_eq!(creations.get(), 1);
+            assert!(!WARMING_CACHE.load(Ordering::Relaxed));
+        }
+    }
 
     #[test]
     fn watchdog_covers_both_the_scan_and_a_live_driver_probe() {

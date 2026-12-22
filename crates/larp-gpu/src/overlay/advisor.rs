@@ -576,6 +576,12 @@ fn current_arch() -> &'static str {
         .map_or("unknown", |desc| architecture(&String::from_utf16_lossy(&desc.Description)))
 }
 
+/// Whether the card is not one known to have FP8, which DLSS presets L and M are made for: an RTX
+/// 20 or 30 has none.
+pub(crate) fn without_fp8() -> bool {
+    !matches!(current_arch(), "ada" | "blackwell")
+}
+
 // Let frame generation, neural rendering and the in-world budget settle.
 fn ready_to_stamp(world: Option<Duration>) -> bool {
     world.is_some_and(|elapsed| elapsed >= Duration::from_secs(5))
@@ -629,7 +635,16 @@ impl Diagnosis {
 
     /// A memory problem: the performance panel shows it even when small.
     pub fn is_memory(&self) -> bool {
-        matches!(self, Diagnosis::VramFull { .. } | Diagnosis::LowMemory { .. })
+        self.memory_alert().is_some()
+    }
+
+    fn memory_alert(&self) -> Option<AlertKind> {
+        match self {
+            Self::VramFull { .. } => Some(AlertKind::Vram),
+            Self::LowMemory { shared: false, .. } => Some(AlertKind::Memory),
+            Self::LowMemory { shared: true, .. } => Some(AlertKind::SharedMemory),
+            _ => None,
+        }
     }
 }
 
@@ -732,8 +747,9 @@ impl Track {
 #[derive(Debug)]
 pub struct Alerts {
     tracks: [Track; KINDS.len()],
-    /// Dismissed with [`DISMISS_KEY`] for this session (`auto`).
-    dismissed: bool,
+    /// Any dismissal silences Auto banners for the session. Remember which
+    /// warning it was so the compact panel can still report other problems.
+    dismissed: Option<AlertKind>,
     /// The bar hidden with [`DISMISS_KEY`] (`always`).
     bar_hidden: bool,
     /// The alert shown after the last step.
@@ -748,7 +764,7 @@ impl Default for Alerts {
 
 impl Alerts {
     pub const fn new() -> Alerts {
-        Alerts { tracks: [Track::NEW; KINDS.len()], dismissed: false, bar_hidden: false, shown: None }
+        Alerts { tracks: [Track::NEW; KINDS.len()], dismissed: None, bar_hidden: false, shown: None }
     }
 
     fn step_sample(&mut self, now: Instant, sample: &AdvisorSample, mode: Mode) {
@@ -768,7 +784,7 @@ impl Alerts {
         }
         self.shown = match mode {
             Mode::Off => None,
-            Mode::Auto if self.dismissed => None,
+            Mode::Auto if self.dismissed.is_some() => None,
             Mode::Always if self.bar_hidden => None,
             Mode::Auto | Mode::Always => KINDS.into_iter().zip(self.tracks).find(|(_, t)| t.active).map(|(k, _)| k),
         };
@@ -800,8 +816,7 @@ impl Alerts {
                 true
             }
             Mode::Auto if self.shown.is_some() => {
-                self.dismissed = true;
-                self.shown = None;
+                self.dismissed = self.shown.take();
                 true
             }
             Mode::Auto | Mode::Off => false,
@@ -873,6 +888,19 @@ pub fn latest() -> Option<Diagnosis> {
     *LATEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// F11 closes the Auto banner and its duplicate in compact F9. Full F9
+/// and F10 still report the live diagnosis, even after a dismissal.
+pub(super) fn panel_diagnosis(size: super::perf::Size) -> Option<Diagnosis> {
+    let diagnosis = latest()?;
+    if size == super::perf::Size::Simple && mode() == Mode::Auto
+        && let Some(kind) = diagnosis.memory_alert()
+        && STATE.lock().unwrap_or_else(|e| e.into_inner()).alerts.dismissed == Some(kind)
+    {
+        return None;
+    }
+    Some(diagnosis)
+}
+
 /// The settings menu redraws when the displayed limiter or alert status changes.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -883,7 +911,7 @@ pub fn generation() -> u64 {
 pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
-        Mode::Auto if state.alerts.dismissed => "Performance alerts dismissed until you restart the game.".into(),
+        Mode::Auto if state.alerts.dismissed.is_some() => "Performance alerts dismissed until you restart the game.".into(),
         Mode::Always if state.alerts.bar_hidden => {
             if DISMISS_OVERRIDDEN.load(Ordering::Relaxed) {
                 format!("Limiter bar hidden. Change Performance overlay key from {DISMISS_KEY} to show it again.")
@@ -1831,6 +1859,44 @@ mod tests {
     }
 
     #[test]
+    fn auto_dismissal_hides_only_the_matching_compact_warning() {
+        use crate::overlay::perf::Size::{Full, Simple};
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let ram = Diagnosis::LowMemory { left: 1 << 30, shared: false };
+        let shared = Diagnosis::LowMemory { left: 1 << 30, shared: true };
+        let vram = Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail };
+        set_mode(Mode::Auto);
+        for kind in KINDS {
+            reset();
+            publish(Some(ram));
+            assert!(!hotkey());
+            assert_eq!(panel_diagnosis(Simple), Some(ram));
+            {
+                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let on = causes(KINDS.map(|k| k == kind));
+                state.alerts.step(now, on, Mode::Auto);
+                assert_eq!(state.alerts.step(now + kind.sustain(), on, Mode::Auto), Some(kind));
+            }
+            assert!(hotkey());
+            for (warning, diagnosis) in [
+                (AlertKind::Memory, ram), (AlertKind::SharedMemory, shared), (AlertKind::Vram, vram),
+            ] {
+                publish(Some(diagnosis));
+                assert_eq!(panel_diagnosis(Simple), (kind != warning).then_some(diagnosis));
+                assert_eq!(panel_diagnosis(Full), Some(diagnosis));
+                assert_eq!(latest(), Some(diagnosis));
+                for mode in [Mode::Always, Mode::Off] {
+                    set_mode(mode);
+                    assert_eq!(panel_diagnosis(Simple), Some(diagnosis));
+                }
+                set_mode(Mode::Auto);
+            }
+        }
+        reset();
+    }
+
+    #[test]
     fn reset_forgets_the_session_but_not_the_settings() {
         let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         set_mode(Mode::Auto);
@@ -1846,7 +1912,7 @@ mod tests {
         assert_eq!(status(), "");
         assert_eq!(mode(), Mode::Auto);
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!state.alerts.dismissed && state.alerts.shown.is_none() && state.drawn.is_none());
+        assert!(state.alerts.dismissed.is_none() && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
     }
 }

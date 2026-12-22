@@ -180,25 +180,48 @@ fn number(text: &str, key: &str, lo: f64, hi: f64) -> Option<f64> {
     }
 }
 
-pub fn options() -> Options {
-    let path = dll_dir().join(INI_NAME);
-    let mut text = std::fs::read_to_string(&path).ok();
-    if let Some(migrated) = text.as_deref().and_then(migrate_disable_fsr) {
-        match std::fs::write(&path, &migrated) {
+/// The ini text to parse, creating or topping up the file as needed. A file that exists but cannot be read
+/// (not UTF-8, locked, no permission) is left exactly as it is and no options are applied: only a missing
+/// file gets the shipped defaults, so an unreadable file can never be replaced by them.
+fn load_ini(path: &std::path::Path) -> String {
+    use std::io::Write;
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let out = missing(None);
+            // create_new, so a file that appeared since the read is never clobbered.
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path).and_then(|mut f| f.write_all(out.as_bytes())) {
+                Ok(()) => eprintln!("uw: created {}", path.display()),
+                Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
+            }
+            return out;
+        }
+        Err(e) => {
+            eprintln!("uw: cannot read {}: {e}; leaving it unchanged and ignoring its options", path.display());
+            return String::new();
+        }
+    };
+    if let Some(migrated) = migrate_disable_fsr(&text) {
+        match std::fs::write(path, &migrated) {
             Ok(()) => eprintln!("uw: migrated disable_fsr to disable_upscaling in {}", path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
-        text = Some(migrated);
+        text = migrated;
     }
-    if !missing(text.as_deref()).is_empty() {
-        let out = match &text { None => missing(None), Some(t) => top_up(t) };
-        match std::fs::write(&path, &out) {
-            Ok(()) => eprintln!("uw: {} {}", if text.is_none() { "created" } else { "added missing options to" }, path.display()),
+    if !missing(Some(&text)).is_empty() {
+        let out = top_up(&text);
+        match std::fs::write(path, &out) {
+            Ok(()) => eprintln!("uw: added missing options to {}", path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
-        text = Some(out);
+        text = out;
     }
-    let mut o = parse(&text.unwrap_or_default());
+    text
+}
+
+pub fn options() -> Options {
+    let path = dll_dir().join(INI_NAME);
+    let mut o = parse(&load_ini(&path));
     if o.res.is_none() && o.auto_res {
         o.res = screen_size();
         match o.res {
@@ -344,6 +367,56 @@ mod tests {
         assert!(new.find("This file is created once").unwrap() < a && a < r && r < h, "{new}");
         assert!(new.contains("auto_res = true\n\n// Output resolution") && new.contains("res_x = 3440\nres_y = 1440\n"));
         assert_eq!(top_up(&new), new, "nothing to add twice");
+    }
+
+    fn temp_ini(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("uw-options-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(INI_NAME)
+    }
+
+    #[test]
+    fn an_unreadable_ini_is_left_alone_and_ignored() {
+        // Saved as ANSI/Windows-1252 (the é is not UTF-8): not missing, so never replaced with defaults.
+        let path = temp_ini("unreadable");
+        let original = b"res_x = 3440\nres_y = 1440\n// caf\xe9\n";
+        std::fs::write(&path, original).unwrap();
+        let o = parse(&load_ini(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), original, "file unchanged byte for byte");
+        assert!(o.res.is_none() && !o.auto_res, "no options applied, shipped defaults not used");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_ini_is_created_with_the_shipped_defaults() {
+        let path = temp_ini("missing");
+        let text = load_ini(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), missing(None));
+        assert!(parse(&text).auto_res);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_valid_ini_is_topped_up_and_its_values_kept() {
+        let path = temp_ini("valid");
+        std::fs::write(&path, "res_x = 3440\nres_y = 1440\n").unwrap();
+        let o = parse(&load_ini(&path));
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("res_x = 3440\nres_y = 1440\n") && on_disk.contains("hud_scale ="), "{on_disk}");
+        assert_eq!(o.res, Some((3440, 1440)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_directory_where_the_ini_belongs_is_not_overwritten() {
+        // A portable unreadable path: reading a directory fails on every platform, root included.
+        let path = temp_ini("directory");
+        std::fs::create_dir(&path).unwrap();
+        let o = parse(&load_ini(&path));
+        assert!(path.is_dir() && std::fs::read_dir(&path).unwrap().next().is_none(), "nothing written");
+        assert!(o.res.is_none() && !o.auto_res);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

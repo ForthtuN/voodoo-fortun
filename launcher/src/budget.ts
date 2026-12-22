@@ -5,6 +5,13 @@ import m from './vram-model.json' with { type: 'json' }
 type Segment = { id: string; labelKey: string; gb: number; kind: 'base' | 'feature' | 'experimental' }
 type Reason = { key: string; params: string[] }
 export const presetAdvice = 'DLSS preset {0} is demanding on this GPU. Try preset K.'
+export const int8Advice = 'Ray Reconstruction is heavy on this card. Set DLSS INT8 acceleration to {0} to make it faster.'
+
+// RTX 20 and 30 cards run the standard Ray Reconstruction model slowly.
+export function suggestInt8(launch: LaunchOptions, hw: Hardware | undefined, rayReconstruction: string, linux: boolean) {
+  return !linux && launch.dlssInt8 === 'off' && rayReconstruction === 'on'
+    && (hw?.arch === 'turing' || hw?.arch === 'ampere')
+}
 const trims = [
   ['neural_rendering', 'off'], ['ray_reconstruction', 'off'], ['frame_warp', 'off'],
   ['dlssInt8', 'off'], ['dlssPreset', 'default'], ['texture_detail', '1 level down'],

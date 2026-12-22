@@ -687,7 +687,7 @@ mod sampler {
         }
 
         fn view(&self) -> PerfView {
-            self.view_with(FrameGen::now(), advisor::latest())
+            self.view_with(FrameGen::now(), advisor::panel_diagnosis(Size::of(self.toggles)))
         }
 
         fn view_with(&self, fg: FrameGen, diagnosis: Option<advisor::Diagnosis>) -> PerfView {

@@ -933,6 +933,50 @@ fn shader_prepare_crashes_get_their_own_advice() {
 }
 
 #[test]
+fn unwind_abort_preserves_the_original_panic_site() {
+    let first =
+        r"thread '<unnamed>' (117) panicked at /rustc/hash/library/core\src\num\f32.rs:1665:9:";
+    let wrapper =
+        r"thread '<unnamed>' (117) panicked at /rustc/hash/library/core\src\panicking.rs:225:5:";
+    let abort = "panic in a function that cannot unwind";
+    let d = diagnostics(&[
+        first,
+        "min > max",
+        "note: run with RUST_BACKTRACE=1",
+        "",
+        wrapper,
+        abort,
+    ]);
+    assert!(d.panic.as_deref().unwrap().ends_with("f32.rs:1665:9:"));
+    let message = diagnose_run(Kind::Play, FAST_FAIL, d.panic.as_deref(), "");
+    assert!(message.contains("f32.rs:1665:9:"), "{message}");
+}
+
+#[test]
+fn unrelated_or_incomplete_panics_keep_the_latest_header() {
+    let first = "thread 'worker' (11) panicked at earlier.rs:2:";
+    let wrapper =
+        "thread 'worker' (11) panicked at /rustc/hash/library/core/src/panicking.rs:225:5:";
+    let abort = "panic in a function that cannot unwind";
+    for lines in [
+        vec![wrapper, abort],
+        vec![first, wrapper],
+        vec![first, wrapper, "different panic", abort],
+        vec![first, "1", "2", "3", "4", wrapper, abort],
+        vec![
+            "thread 'worker' (12) panicked at other.rs:3:",
+            wrapper,
+            abort,
+        ],
+    ] {
+        let d = diagnostics(&lines);
+        assert!(d.panic.as_deref().unwrap().ends_with("panicking.rs:225:5:"));
+    }
+    let d = diagnostics(&[first, "thread 'worker' (11) panicked at later.rs:4:", abort]);
+    assert_eq!(d.panic.as_deref(), Some("panicked at later.rs:4:"));
+}
+
+#[test]
 fn panics_are_not_reported_as_vram_problems() {
     let text = diagnose_panic(
         Kind::Shaders,

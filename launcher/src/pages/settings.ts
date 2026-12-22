@@ -3,7 +3,7 @@ import { parents, settingsSections } from './settings/sections'
 import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
-import { presetAdvice } from '../budget'
+import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
 import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
@@ -351,6 +351,11 @@ function drawSettingsTabContent(): void {
         const advice = fit.reasons.find(reason => reason.key === presetAdvice)
         if (advice) row.querySelector('.setting-info')?.insertAdjacentHTML('beforeend',
           `<p class="setting-desc">${tx(advice.key, ...advice.params)}</p>`)
+      }
+      if ((key === 'ray_reconstruction' || key === 'dlssInt8') && !row.classList.contains('is-dimmed')
+          && suggestInt8(state.config.launch, state.hardware, settingValue('ray_reconstruction'), !!state.config.linux)) {
+        row.querySelector('.setting-info')?.insertAdjacentHTML('beforeend',
+          `<p class="setting-desc">${tx(int8Advice, t('Auto · Precision (INT8)'))}</p>`)
       }
       decorateRow(row, key)
     }

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
+import { segmentedTitleControls } from '../src/controls.ts'
 import { t } from '../src/i18n.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 
@@ -11,7 +12,7 @@ const names = [
   'installUpdate', 'runRunnerAction', 'runnerBlocked', 'editRunner', 'commitRunner', 'restoreRunnerField',
   'requiredSetupFailure', 'syncRunnerControls', 'firstRunReady', 'launchProcess', 'changedSettings', 'resetOverrides',
   'resetSetting', 'resetActiveSettingsTab', 'refreshPcChecks', 'saveConfig', 'settingValue', 'reviewLauncherImport',
-  'resolvePendingImport', 'updateActionbar', 'firstRunPlayHint',
+  'resolvePendingImport', 'updateActionbar', 'firstRunPlayHint', 'isFieldModified', 'isTitleModified', 'isLaunchModified',
 ]
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -30,6 +31,7 @@ function fixture() {
     runtimeDir: '/install', core: config.paths.larpExe, messages: [],
   }
   const s = {
+    segmentedTitleControls,
     syncDropdowns() {}, dropdownTarget: field => field,
     calls, config, boot: { config, platform, appVersion: '1' }, t, structuredClone, icons: {},
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, savingCount: 0, configQueue: Promise.resolve(),
@@ -365,4 +367,31 @@ test('N14 a delayed background scan cannot reinstate an obsolete setup failure',
   assert.equal(s.firstRunReady(), true)
   assert.deepEqual(Array.from(s.setupChecks, row => row.status), ['ok'])
   assert.equal(s.setupReport.current.error, false)
+})
+
+test('a default saved under its own name does not count as changed', () => {
+  const s = fixture()
+  for (const [key, same, other] of [['texture_sharpness', 'sharp', 'soft'], ['anisotropic_filtering', 'on', 'off']]) {
+    for (const [value, modified] of [['default', false], [same, false], [other, true]]) {
+      s.values[key] = value
+      assert.equal(s.isTitleModified(key), modified, key + ' ' + value)
+    }
+  }
+})
+
+test('First-person view counts as changed only when enabled', () => {
+  const s = fixture()
+  s.config.launch.console = 'series-s'
+  s.boot.defaultLaunch = {}
+  s.definitions.set('first_person', { key: 'first_person' })
+  const sections = [{ id: 'picture', keys: ['first_person'] }]
+  for (const [value, modified] of [['default', false], ['on', true], ['off', false]]) {
+    s.values.first_person = value
+    assert.equal(s.isTitleModified('first_person'), modified, value)
+    assert.equal(s.changedSettings(sections).has('first_person'), modified, value)
+  }
+  s.pendingSettingWrites.first_person = 'on'
+  assert.equal(s.changedSettings(sections).has('first_person'), true)
+  s.pendingSettingWrites.first_person = 'off'
+  assert.equal(s.changedSettings(sections).has('first_person'), false)
 })

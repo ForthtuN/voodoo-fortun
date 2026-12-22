@@ -1073,6 +1073,21 @@ pub(crate) fn frame_load(load: Load) {
     }
 }
 
+/// The mean of usable readings. A real share can round down to zero.
+struct DriverShare {
+    sum: u64,
+    usable: u64,
+}
+
+impl std::fmt::Display for DriverShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.sum.checked_div(self.usable) {
+            Some(percent) => write!(f, "{percent}%"),
+            None => f.write_str("unavailable"),
+        }
+    }
+}
+
 /// The log's line of what the automatic policy went by since the last.
 fn auto_line(unslept: u64) {
     if !follows_cpu_bound_now() {
@@ -1082,13 +1097,13 @@ fn auto_line(unslept: u64) {
     let [pacing, unread, busy, wait, present, cap] = std::mem::take(&mut watch.bound.kept);
     let readings = std::mem::take(&mut watch.readings);
     let usable = std::mem::take(&mut watch.usable);
-    let gpu_busy = std::mem::take(&mut watch.busy_sum) / usable.max(1);
+    let share = DriverShare { sum: std::mem::take(&mut watch.busy_sum), usable };
     let read_us = std::mem::take(&mut watch.read_us) / readings.max(1);
     let longest_us = std::mem::take(&mut watch.read_longest_us);
     tracing::info!(
         last = ?watch.reading,
         next = watch.bound.need,
-        "Reflex auto since the last line: the GPU {gpu_busy}% busy by the driver's reports ({usable} of {readings} readings usable, \
+        "Reflex auto since the last line: mean driver GPU active/frame time {share} ({usable} of {readings} readings usable, \
          {read_us} us each, the longest {longest_us} us); ticks without a sleep {unslept}; frames that kept the sleep: frame \
          generation or a limit {pacing}, no reading {unread}, a busy GPU {busy}, waits for the GPU {wait}, a blocked present \
          {present}, the frame cap {cap}"
@@ -1837,6 +1852,15 @@ mod tests {
         let word = |at: usize| unsafe { (&raw const results).cast::<u8>().add(at).cast::<u32>().read() };
         assert_eq!(word(8 + 63 * 240 + 112), 0x1234_5678);
         assert_eq!(word(8 + 63 * 240 + 116), 0x0BAD_CAFE);
+    }
+
+    #[test]
+    fn auto_line_distinguishes_unavailable_timings_from_zero_percent() {
+        let share = |sum, usable| DriverShare { sum, usable }.to_string();
+        assert_eq!(share(0, 0), "unavailable");
+        assert_eq!(share(0, 1), "0%");
+        assert_eq!(share(111, 2), "55%");
+        assert_eq!(share(400, 4), "100%");
     }
 
     #[test]

@@ -220,11 +220,15 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | undefined> {
   if (state.updateInstalling || (key === 'larpExe' && state.boot?.platform && !state.boot.platform.pickers.some(([id]) => id === key))) return
   const revision = state.updateRevision
+  // A blur save can already be in flight before Browse receives the click.
+  if (state.pendingPaths?.size) await Promise.allSettled([...state.pendingPaths])
+  if (state.updateInstalling || revision !== state.updateRevision) return
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
   const locatingCore = key === 'larpExe' && state.firstRunPending
-  const current = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
+  const currentPath = () => key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
+  const current = currentPath()
   const chosen = await open({
     title: locatingCore ? t('Locate core') : t('Select {0}', t(field?.label ?? 'MFG-Unlocker DLL')),
     directory: !ext,
@@ -234,6 +238,8 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | und
   })
   if (key === 'cacheDir' && state.cacheEdit !== before) return
   if (revision !== state.updateRevision || typeof chosen !== 'string') return
+  // A path save can finish while the native dialog is open.
+  if (currentPath() !== current) return
   if (chosen === current && !state.config.linux?.gameFile && (key === 'gameDir' || key === 'larpExe')) {
     await refreshReady()
     return state.pathStates[key].state === 'ok'

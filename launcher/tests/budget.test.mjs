@@ -12,7 +12,7 @@ registerHooks({
     return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
-const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
+const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice, int8Advice, suggestInt8 } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
@@ -200,6 +200,18 @@ test('the VRAM card holds the over-budget warning and compute advice, the headli
   assert.doesNotMatch(app.renderFitHint(fit), /Likely too much/)
 })
 
+test('INT8 is suggested only for Ray Reconstruction on an RTX 20 or 30 that does not use it', () => {
+  const launch = config().launch
+  assert.ok(suggestInt8(launch, ampere, 'on', false))
+  assert.ok(suggestInt8(launch, { ...ampere, arch: 'turing' }, 'on', false))
+  assert.ok(!suggestInt8(launch, ampere, 'off', false))
+  assert.ok(!suggestInt8(launch, ampere, 'default', false))
+  assert.ok(!suggestInt8(launch, ampere, 'on', true), 'the add-on is for Windows')
+  assert.ok(!suggestInt8({ ...launch, dlssInt8: 'auto-precision' }, ampere, 'on', false))
+  for (const arch of ['ada', 'blackwell', 'rdna3', 'unknown']) assert.ok(!suggestInt8(launch, { ...ampere, arch }, 'on', false), arch)
+  assert.ok(!suggestInt8(launch, undefined, 'on', false))
+})
+
 test('the VRAM card lists what uses VRAM biggest first and opens only on request', () => {
   const app = fixture()
   const fit = app.currentFit()
@@ -220,6 +232,21 @@ test('a partial trim leaves the warning in the meter and the confirmation with U
   assert.match(app.renderFitHint(), /Graphics settings trimmed\..*undo-fit/s)
   assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
   assert.doesNotMatch(app.renderFitHint(), /Likely too much/)
+})
+
+test('a trim turns Ray Reconstruction off before it lowers the preset', () => {
+  const app = fixture()
+  app.config = config({ resolution: '3840x2160' })
+  app.values = {}
+  app.applyGraphicsPreset('quality')
+  Object.assign(app.values, { ray_reconstruction: 'on', frame_generation: 'off' })
+  assert.equal(app.currentFit().verdict, 'over')
+  const before = structuredClone(app.values)
+  app.handleFitAction('trim-fit')
+  assert.notEqual(app.currentFit().verdict, 'over')
+  assert.deepEqual(app.values, { ...before, ray_reconstruction: 'off' })
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, before)
 })
 
 test('an untouched partial tier trim keeps Undo even with more granular trims available', () => {
@@ -431,7 +458,7 @@ test('VRAM labels and all structured reasons are translated across the 13 catalo
   const files = readdirSync(locales).filter(file => file.endsWith('.ts'))
   assert.equal(files.length, 13)
   const keys = ['Approx. VRAM fit', 'About {0}-{1} GB of ~{2} GB', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
-    'Graphics settings trimmed.', 'Dismiss', presetAdvice,
+    'Graphics settings trimmed.', 'Dismiss', presetAdvice, int8Advice,
     'Fits.', 'Fits. Full texture detail.', 'Fits. Distant textures may soften in busy areas.', 'PS5 Pro detail',
     'Likely too much for this GPU. Expect stutter or softer textures.',
     'Last run: {0} GB peak of {1} GB (no memory slowdowns)', 'Last run: {0} GB peak of {1} GB (memory pressure seen)',

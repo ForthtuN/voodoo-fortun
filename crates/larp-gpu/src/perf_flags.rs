@@ -33,26 +33,6 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// [`env_bool`] for a switch that is off unless asked for: on only when set
-/// to `1`, `on`, `true` or `yes` ([`flag_opted_in`]).
-pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = flag_opted_in(std::env::var_os(var).as_deref());
-        tracing::info!(on, "perf: {label} ({var}, off unless 1)");
-        on
-    })
-}
-
-/// Whether an opt-in switch's value turns it on: `1`, `on`, `true` or `yes`,
-/// trimmed like [`flag_on`] and case-insensitive. Unset, empty, `0`, `off`
-/// and anything else leave it off.
-fn flag_opted_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
-}
-
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set LARP_UPLOAD_ARENA_SHARED=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
@@ -135,26 +115,8 @@ pub(crate) fn check_default_on<const N: usize>(test: &str, names: [&str; N], rea
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, flag_opted_in};
+    use super::flag_on;
     use std::ffi::OsStr;
-
-    #[test]
-    fn opt_in_switches_need_an_explicit_yes() {
-        for (value, on) in [
-            (None, false),
-            (Some(""), false),
-            (Some("0"), false),
-            (Some("off"), false),
-            (Some("2"), false),
-            (Some("1"), true),
-            (Some(" 1 "), true),
-            (Some("ON"), true),
-            (Some("true"), true),
-            (Some("Yes\r\n"), true),
-        ] {
-            assert_eq!(flag_opted_in(value.map(OsStr::new)), on, "{value:?}");
-        }
-    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

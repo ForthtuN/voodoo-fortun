@@ -2,6 +2,8 @@ use std::{env, fs, path::PathBuf};
 
 include!("../../crates/larp-gpu/src/retired_shaders.rs");
 
+const PACK_EXTENSIONS: &[&str] = &["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+
 fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shaders_dir = manifest_dir.join("../../shaders/replace");
@@ -20,7 +22,7 @@ fn emit_shipped_shaders() {
             };
             let shipped = match ext.to_ascii_lowercase().as_str() {
                 "hlsl" => path.with_extension("dxil"),
-                "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs" => path,
+                ext if ext != "dxil" && PACK_EXTENSIONS.contains(&ext) => path,
                 _ => continue,
             };
             if let Some(name) = shipped.file_name().and_then(|n| n.to_str()) {
@@ -28,11 +30,19 @@ fn emit_shipped_shaders() {
             }
         }
     }
+    // Retired sources may already be gone. Recognize their old files for
+    // cleanup without requiring them in the current release pack.
+    for stem in RETIRED {
+        for ext in PACK_EXTENSIONS {
+            names.push(format!("{stem}.{ext}"));
+        }
+    }
     names.sort();
     names.dedup();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let mut code = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
+    let mut code = format!("pub(crate) const PACK_EXTENSIONS: &[&str] = &{PACK_EXTENSIONS:?};\n");
+    code.push_str("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
     for name in &names {
         code.push_str(&format!("    {name:?},\n"));
     }

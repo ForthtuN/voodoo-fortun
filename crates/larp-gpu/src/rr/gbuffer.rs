@@ -83,6 +83,7 @@ pub(crate) fn camera_cut(now: u64) {
     let stale = |frame: u64| kept.is_none_or(|first| frame < first);
     let _ = super::HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
     let _ = super::VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
+    super::water::forget(stale);
 }
 
 pub(crate) fn latest() -> Option<Bound> {

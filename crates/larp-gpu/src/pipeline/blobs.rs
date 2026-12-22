@@ -1324,15 +1324,18 @@ fn request_save() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    flush(Duration::from_secs(2));
+    say("the end");
+}
+
+/// Waits up to `limit` for the writers' queue to be empty.
+fn flush(limit: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
-            COUNTS.queue.load(Acquire) > 0
-        })
-        .unwrap_or_else(|e| e.into_inner()),
+        done.wait_timeout_while(held, limit, |_| COUNTS.queue.load(Acquire) > 0)
+            .unwrap_or_else(|e| e.into_inner()),
     );
-    say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1551,7 +1554,11 @@ mod tests {
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        end();
+        // The writers run below normal priority outside bulk builds, so a
+        // busy machine can keep them off the CPU for longer than `end`'s 2 s.
+        // Wait as `end` does, with room for that: an empty queue still
+        // needs every shard's writes.
+        flush(Duration::from_secs(60));
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {

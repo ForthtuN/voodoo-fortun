@@ -205,6 +205,8 @@ impl FaultStack {
 pub(super) struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
     pub(super) panic: Option<String>,
+    panic_thread: Option<(u64, u8)>,
+    before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
     pub(super) stack: FaultStack,
@@ -220,6 +222,40 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    // Rust can print a second panic from core when the first crosses an
+    // ABI boundary. Only join adjacent reports on the same numbered thread.
+    fn observe_panic(&mut self, line: &Line, lower: &str) {
+        if let Some(origin) = self.before_abort.take()
+            && lower.trim() == "panic in a function that cannot unwind"
+        {
+            self.panic = Some(origin);
+            self.panic_thread = None;
+            return;
+        }
+        let Some(at) = lower.find("panicked at ") else {
+            // Allow the panic message, Rust's backtrace hint and a blank line.
+            self.panic_thread = self
+                .panic_thread
+                .and_then(|(id, left)| left.checked_sub(1).map(|remaining| (id, remaining)));
+            return;
+        };
+        let thread = lower[..at]
+            .strip_prefix("thread '")
+            .and_then(|s| s.strip_suffix(") "))
+            .and_then(|s| s.rsplit_once("' ("))
+            .and_then(|(_, id)| id.parse::<u64>().ok());
+        let previous = self.panic.replace(line.text[at..].trim().to_owned());
+        if let (Some(id), Some((last, _))) = (thread, self.panic_thread)
+            && id == last
+            && lower[at..]
+                .replace('\\', "/")
+                .contains("/library/core/src/panicking.rs:")
+        {
+            self.before_abort = previous;
+        }
+        self.panic_thread = thread.map(|id| (id, 3));
+    }
+
     pub(super) fn observe(&mut self, kind: Kind, line: &Line, lower: &str) {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
@@ -230,9 +266,7 @@ impl Diagnostics {
         if line.source != "stderr" {
             return;
         }
-        if let Some(at) = lower.find("panicked at ") {
-            self.panic = Some(line.text[at..].trim().to_owned());
-        }
+        self.observe_panic(line, lower);
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");

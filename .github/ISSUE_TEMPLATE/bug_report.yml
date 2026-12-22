@@ -107,6 +107,9 @@ body:
     attributes:
       label: Logs (required)
       description: |
+        **Before attaching logs, review a copy and redact usernames, personal paths and other identifying details.**
+        Keep the error messages and timestamps. Do not attach saves, game files, caches or unredacted crash dumps.
+
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
         - Windows: `launcher.log` from **Console → Open Logs Folder**
         - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.

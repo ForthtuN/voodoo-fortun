@@ -1,5 +1,5 @@
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts } from './settings/bindings'
+import { bindingConflicts, bindingKeyId } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -270,13 +270,15 @@ function commitCapturedKey(token: string): void {
   const { action, index } = state.capturingBind
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]
-  const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
-  // Replacing a slot with a key that already belongs to the same action
-  // removes only the old slot. Never overwrite an unrelated third key.
   if (index === null && current.length && state.boot.singleKeyActions.includes(action)) {
     views.drawSettingsTabContent()
     return
   }
+  const key = bindingKeyId(token)
+  const matches = (existing: string) => bindingKeyId(existing) === key
+  const existingIdx = current.findIndex(matches)
+  // Replacing a slot with a key that already belongs to the same action
+  // removes only the old slot. Never overwrite an unrelated third key.
   if (index === null) {
     if (existingIdx === -1) current.push(token)
   } else if (existingIdx !== -1 && existingIdx !== index) {
@@ -286,7 +288,7 @@ function commitCapturedKey(token: string): void {
   }
   state.bindingsState.keys[action] = current
   views.drawSettingsTabContent()
-  const selected = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
+  const selected = current.findIndex(matches)
   el(`bind-${action}-${selected}`)?.focus({ preventScroll: true })
   void persistBindings(t('Keybind saved'))
 }

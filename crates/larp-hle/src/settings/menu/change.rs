@@ -31,6 +31,13 @@ fn hidden(def: &Setting, index: usize) -> bool {
     def.target == Target::UpscalerScale && def.choices[index].value == 1.0 && !larp_gpu::dlss::native_available()
 }
 
+/// Whether the saved choice changes anything at the next start. The default
+/// and the choice it stands for are the same.
+pub(super) fn waits_for_start(s: &State, opt: &Opt, saved: Pick) -> bool {
+    let value = |pick: Pick| pick.map(|i| opt.def.choices[i].value).or_else(|| default_value(s, opt));
+    matches!(opt.when(s.live), When::Start(_)) && saved != opt.running && value(saved) != value(opt.running)
+}
+
 pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
     if let Some((_, value)) = opt.env {
         return Some(value);
@@ -188,10 +195,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let report = framegen::report(s, def.key);
+    let later = waits_for_start(s, &s.opts[o], to);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
     let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
-    let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({tag})"),
         None if later => ", from the next start".into(),

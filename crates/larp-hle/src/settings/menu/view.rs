@@ -2,7 +2,7 @@
 
 use super::*;
 use catalog::Kind;
-use change::{Steps, default_value, effective};
+use change::{Steps, default_value, effective, waits_for_start};
 use larp_game::settings::{Target as OptionTarget, When};
 use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting, Tag}};
 
@@ -149,7 +149,7 @@ fn setting(s: &State, item: Item) -> Setting {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
                 Some("Environment".into())
-            } else if matches!(opt.when(s.live), When::Start(_)) && saved != opt.running {
+            } else if waits_for_start(s, opt, saved) {
                 Some("Next start".into())
             } else {
                 None
@@ -253,7 +253,7 @@ fn status(s: &State, item: Item) -> Option<Status> {
             if framegen::report(s, key).blocked && s.menu.frame_gen.running.is_none() {
                 return Some(Status { text: "Frame generation is not running.".into(), problem: true });
             }
-            if matches!(opt.when(s.live), When::Start(_)) && opt.running != opt.wanted {
+            if waits_for_start(s, opt, opt.wanted) {
                 let running = opt.running.map(|i| opt.def.choices[i].value).or_else(|| default_value(s, opt));
                 format!("This run: {}", value(opt, running))
             } else {

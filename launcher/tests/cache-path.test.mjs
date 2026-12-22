@@ -322,3 +322,44 @@ test('Apply NV Profile needs only the executable even after a rejected cache edi
   await s.launchProcess('profile')
   assert.equal(s.started.length, 1)
 })
+
+test('a delayed file picker cannot replace a path saved while it was open', async () => {
+  const s = fixture()
+  s.config.paths.gameDir = '/games/old'
+  const dialog = Promise.withResolvers()
+  s.pick = dialog.promise
+  const changes = []
+  s.changePath = async (key, path) => { changes.push([key, path]); return true }
+  const pending = s.pickPath('gameDir')
+  s.config.paths.gameDir = '/games/newer'
+  dialog.resolve('/games/from-dialog')
+  await pending
+  assert.deepEqual(changes, [])
+
+  s.pick = Promise.resolve('/games/chosen')
+  await s.pickPath('gameDir')
+  assert.deepEqual(changes, [['gameDir', '/games/chosen']])
+})
+
+test('a blur save pending before Browse settles first so the picked folder still applies', async () => {
+  const s = fixture()
+  s.config.paths.gameDir = '/games/old'
+  const blurSave = Promise.withResolvers()
+  const blurPromise = blurSave.promise.finally(() => s.pendingPaths.delete(blurPromise))
+  s.pendingPaths = new Set([blurPromise])
+  let openedWith = null
+  s.open = opts => {
+    openedWith = opts.defaultPath
+    return Promise.resolve('/games/picked')
+  }
+  const changes = []
+  s.changePath = async (key, path) => { changes.push([key, path]); return true }
+  const picking = s.pickPath('gameDir')
+  await tick()
+  assert.equal(openedWith, null, 'dialog waits for prior blur save before opening')
+  s.config.paths.gameDir = '/games/typed'
+  blurSave.resolve(true)
+  await picking
+  assert.equal(openedWith, '/games/typed')
+  assert.deepEqual(changes, [['gameDir', '/games/picked']])
+})

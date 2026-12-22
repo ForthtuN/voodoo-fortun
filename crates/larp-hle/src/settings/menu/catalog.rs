@@ -214,6 +214,15 @@ options! {
         "texture_detail" => row("Texture quality",
             "Lower this first if you run out of VRAM. Each step down halves the resolution of streamed textures.")
             .reverse(),
+        "texture_sharpness" => row("Texture sharpness",
+            "Sharp keeps fine texture detail when upscaling. Choose Soft if metal grating or fabric shimmers. Applies \
+             after a restart.")
+            .reverse(),
+        "anisotropic_filtering" => row("16x anisotropic filtering",
+            "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's own, lower levels. Applies \
+             after a restart, which prepares some shaders again."),
+        "full_reflections" => row("Full-detail reflections",
+            "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
         "draw_scale" => row("Draw distance",
             "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects.")
             .slider(),
@@ -515,6 +524,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "on") => "On",
         (_, "boost") => "Boost",
         (_, "full") => "Full",
+        ("texture_sharpness", "sharp") => "Sharp",
+        ("texture_sharpness", "soft") => "Soft",
         (_, "native") => "Native",
         (_, "ultra quality") => "Ultra quality",
         (_, "quality") => "Quality",
@@ -637,6 +648,7 @@ mod tests {
             order(def).into_iter().map(|i| choice(key, def.choices[i].text)).collect::<Vec<_>>()
         };
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);
+        assert_eq!(steps("texture_sharpness"), ["Off", "Soft", "Sharp"]);
         assert_eq!(steps("upscaler_mode"), [
             "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);

@@ -155,7 +155,7 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
+//! (`crate::cardmem`): they use the base target, without FG burst room. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
@@ -165,9 +165,8 @@
 //! reserve, which the next textures take. With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. Below 15 GiB, holes in partly occupied heaps
-//! receive no credit by default: DXGI still counts the entire allocation.
-//! Larger cards credit free space because a dropped texture's piece goes back
+//! system by the allocator. By default all cards credit free space in
+//! partly occupied heaps because a dropped texture's piece goes back
 //! to its heap and the heap stays while a texture is in it: the memory in
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
@@ -2902,8 +2901,11 @@ fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
 /// without a usable budget, whatever the launch limit.
 fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Option<(u64, u64)> {
     let f = crate::cardmem::pressure_figures(figures)?;
-    let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-    Some((kept_limit(f.target(), cap), asked))
+    // The heaps already leave room for incoming textures. Charging FG burst
+    // room here too drains reusable mips before the ordinary margin (#4993).
+    let target = f.base_target();
+    let asked = f.used.saturating_add(f.reserve()).saturating_sub(target);
+    Some((kept_limit(target, cap), asked))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -4588,13 +4590,13 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        kept_budget(Some(f), None).map_or(0, |(_, asked)| asked >> 20)
                     )
                 });
                 format!(
                     "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
                     f.used >> 20,
-                    f.target() >> 20,
+                    f.base_target() >> 20,
                     f.budget >> 20,
                     f.reserve() >> 20
                 )
@@ -5170,7 +5172,7 @@ mod kept_limit_tests {
         AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, credits_holes,
         kept_budget, kept_cap, kept_deficit, kept_limit, try_trim,
     };
-    use crate::cardmem::{Figures, compaction_threshold_for};
+    use crate::cardmem::{Figures, TEST_GENERATED_EACH, compaction_threshold_for};
 
     /// Seeds a kept texture without a device: the tested path only reads the
     /// store's byte count and the hosted reference.
@@ -5186,6 +5188,57 @@ mod kept_limit_tests {
         });
         store.kept.insert(tick, name);
         store.kept_bytes += bytes;
+    }
+
+    #[test]
+    fn fg_burst_room_does_not_drain_kept_mips_on_an_eight_gb_card() {
+        // #4993: 3x generation reserves 448 MiB beyond the ordinary margin.
+        let budget = 7190 << 20;
+        let f = Figures { budget, system: budget, used: 6398 << 20 };
+        let base = budget - budget / 32;
+        TEST_GENERATED_EACH.set(Some(2));
+        let target = f.target();
+        let default = kept_budget(Some(f), None);
+        let capped = kept_budget(Some(f), Some(512 << 20));
+        let in_reserve = kept_budget(Some(Figures { used: base, ..f }), None);
+        TEST_GENERATED_EACH.set(None);
+
+        assert_eq!((base >> 20, target >> 20), (6965, 6517));
+        assert_eq!((f.used + f.reserve() - target) >> 20, 330);
+        assert_eq!(default, Some((base / 24, 0)));
+        assert_eq!(capped, Some((512 << 20, 0)));
+        // At the base target, existing heap holes covering the reserve suffice.
+        let (_, asked) = in_reserve.unwrap();
+        assert_eq!(kept_deficit(asked, 0, f.reserve()), 0);
+    }
+
+    #[test]
+    fn fg_kept_mips_still_make_room_inside_the_margin_and_at_budget() {
+        let budget = 7190 << 20;
+        let base = budget - budget / 32;
+        for used in [base + 1, budget, budget + 1] {
+            let f = Figures { budget, system: 8 << 30, used };
+            TEST_GENERATED_EACH.set(Some(2));
+            let result = kept_budget(Some(f), None);
+            TEST_GENERATED_EACH.set(None);
+            let (limit, asked) = result.unwrap();
+            assert_eq!(asked, f.reserve() + (used - base));
+            assert!(kept_deficit(asked, 0, 0) >= limit);
+        }
+    }
+
+    #[test]
+    fn kept_budget_without_fg_matches_the_original_limit_and_reserve() {
+        let budget = 7190 << 20;
+        let f = Figures { budget, system: budget, used: 0 };
+        let start = f.target() - f.reserve();
+        for used in [0, start, start + 1, f.target(), budget, budget + 1, u64::MAX] {
+            for cap in [None, Some(0), Some(512 << 20)] {
+                let asked = used.saturating_add(f.reserve()).saturating_sub(f.target());
+                let result = kept_budget(Some(Figures { used, ..f }), cap);
+                assert_eq!(result, Some((kept_limit(f.target(), cap), asked)));
+            }
+        }
     }
 
     #[test]
@@ -5221,7 +5274,7 @@ mod kept_limit_tests {
     fn a_new_card_sample_rechecks_the_kept_limit_during_a_long_frame() {
         let mut store = super::Store::default();
         let card = |budget| Figures { budget, system: budget, used: 0 };
-        let limit = |budget| kept_limit(card(budget).target(), kept_cap());
+        let limit = |budget| kept_limit(card(budget).base_target(), kept_cap());
 
         // Reading the card can itself refresh the sample.
         store.trim_at(10, 1, || (2, Some(card(16 << 30))));

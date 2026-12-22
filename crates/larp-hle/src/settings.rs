@@ -213,6 +213,14 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+/// Read once by `apps/larp`, before the title starts.
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether reflections are asked for at full detail at every quality level.
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -356,7 +364,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::FramePacing => {
+        Target::TextureSharpness => larp_gpu::parse_texture_sharpness(&text).map(f64::from),
+        Target::RayReconstruction
+        | Target::ScreenEffect(_)
+        | Target::Hdr
+        | Target::FramePacing
+        | Target::AnisotropicFiltering
+        | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -474,6 +488,10 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::NeuralRenderingPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        // Read once, with the first sampler and with the device.
+        Target::TextureSharpness => larp_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
+        Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
+        Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -559,6 +577,9 @@ fn ours_status(def: &Setting) -> String {
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::FramePacing
+        | Target::TextureSharpness
+        | Target::AnisotropicFiltering
+        | Target::FullReflections
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -622,17 +643,18 @@ fn save_choice(
     Ok(())
 }
 
-/// Offline translation needs the same screen effects as gameplay before
-/// the first cache lookup. Do not create settings, initialize the F10 menu,
-/// or apply unrelated options when preparing shaders.
-pub fn prepare_screen_effects(path: &Path) {
+/// Offline preparation needs the options that change shaders or pipelines as
+/// gameplay has them, before the first cache lookup and before the device. Do
+/// not create settings, initialize the F10 menu, or apply unrelated options
+/// when preparing shaders.
+pub fn prepare_options(path: &Path) {
     let text = read_settings(path).unwrap_or_else(|e| {
-        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        tracing::warn!(error = ?e.kind(), "settings: could not read the options for shader preparation, using defaults");
         None
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_)) {
+        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
             ours(o.def, o.written());
         }
     }
@@ -990,6 +1012,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
+            | Target::AnisotropicFiltering
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1047,6 +1072,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
+            | Target::AnisotropicFiltering
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1961,6 +1989,99 @@ mod tests {
     }
 
     #[test]
+    fn sampler_options_have_the_defaults_and_words_of_the_layer() {
+        for (target, default, value) in
+            [(Target::TextureSharpness, "sharp", 0.0), (Target::AnisotropicFiltering, "on", 1.0)]
+        {
+            let def = SETTINGS.iter().find(|d| d.target == target).unwrap();
+            assert_eq!(parse(def, "default"), Some(None));
+            assert_eq!(def.target.layer_default(), Some(default));
+            // What `ours` gives for the default.
+            assert!(def.choices.iter().any(|c| c.text == default && c.value == value));
+            assert!(matches!(def.when, When::Start(_)));
+            for (n, choice) in def.choices.iter().enumerate() {
+                assert_eq!(parse(def, choice.text), Some(Some(n)));
+                if target == Target::TextureSharpness {
+                    assert_eq!(larp_gpu::parse_texture_sharpness(choice.text), Some(choice.value as u32));
+                }
+            }
+            assert!(file::default_text().contains(&format!("{} = default\n", def.key)));
+        }
+    }
+
+    #[test]
+    fn sampler_options_reach_the_first_sampler_and_stay_for_the_run() {
+        // They are fixed once per process: each case in a child of its own.
+        const CHILD: &str = "LARP_TEST_SAMPLER_OPTIONS";
+        const NAMES: [&str; 2] = ["LARP_SECONDARY_MIP_BIAS", "LARP_ANISO_16"];
+        let cases: [([Option<&str>; 2], &str, (u32, bool)); 6] = [
+            ([None, None], "", (0, true)),
+            ([None, None], "texture_sharpness = soft\nanisotropic_filtering = off\n", (1, false)),
+            ([None, None], "texture_sharpness = sharp\nanisotropic_filtering = on\n", (0, true)),
+            // The variables win, by the words of earlier versions too.
+            ([Some("1"), Some("1")], "texture_sharpness = off\nanisotropic_filtering = off\n", (0, true)),
+            ([Some("0"), Some("0")], "anisotropic_filtering = on\n", (2, false)),
+            // One that names nothing leaves the file's.
+            ([Some("blurry"), Some("16x")], "texture_sharpness = off\nanisotropic_filtering = off\n", (2, false)),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, (values, ..)) in cases.iter().enumerate() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]).env(CHILD, n.to_string());
+                for (name, value) in NAMES.iter().zip(values) {
+                    match value {
+                        Some(value) => child.env(name, value),
+                        None => child.env_remove(name),
+                    };
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (_, text, expected) = cases[case.parse::<usize>().unwrap()];
+        let path = std::env::temp_dir().join(format!("larp-samplers-{}.ini", std::process::id()));
+        std::fs::write(&path, format!("[picture]\n{text}")).unwrap();
+        load(path.clone());
+        assert_eq!(larp_gpu::sampler_options(), expected);
+        // Nothing changes until the next start.
+        let other = if expected.1 { "off" } else { "on" };
+        std::fs::write(&path, format!("[picture]\ntexture_sharpness = soft\nanisotropic_filtering = {other}\n")).unwrap();
+        load(path.clone());
+        assert_eq!(larp_gpu::sampler_options(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_preparation_filters_as_the_game_will() {
+        // Fixed once per process, as above.
+        const CHILD: &str = "LARP_TEST_PREPARED_ANISO16";
+        let Ok(value) = std::env::var(CHILD) else {
+            for value in ["default", "on", "off"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, value)
+                    .env_remove("LARP_ANISO_16")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"), "{value}: {stdout}");
+            }
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("larp-prepared-{}.ini", std::process::id()));
+        std::fs::write(&path, format!("[picture]\nanisotropic_filtering = {value}\n")).unwrap();
+        prepare_options(&path);
+        assert_eq!(larp_gpu::sampler_options().1, value != "off");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn frame_warp_and_its_reach_are_live_picture_options() {
         let picture: Vec<_> = SETTINGS
             .iter()
@@ -2300,6 +2421,20 @@ mod tests {
     }
 
     #[test]
+    fn menu_replaces_only_the_last_value_and_keeps_inline_comments() {
+        use larp_game::settings::Page;
+        let text = "[picture]\nhdr = on ; earlier\n\thdr\t=  off\t# old = off\nfov=80; note\n";
+        let mut file = file::File::parse(text);
+        file.set("hdr", "default", Page::Picture);
+        file.set("fov", "85", Page::Picture);
+        assert_eq!(
+            file.text(),
+            "[picture]\nhdr = on ; earlier\n\thdr\t=  default\t# old = off\nfov=85; note\n"
+        );
+        assert_eq!(file.entries().last().unwrap().value, "85");
+    }
+
+    #[test]
     fn menu_preserves_unreadable_settings_and_merges_after_recovery() {
         use std::fs;
         let unique = std::time::SystemTime::now()
@@ -2315,7 +2450,7 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
 
-        let actual = "\u{feff}[picture]\r\n; keep this\r\nhdr = on\r\nfirst_person_fov = 80\r\n";
+        let actual = "\u{feff}[picture]\r\n; keep this\r\nhdr = on\r\nfirst_person_fov = 80  ; keep this too\r\n";
         fs::write(&path, actual).unwrap();
         #[cfg(windows)]
         {

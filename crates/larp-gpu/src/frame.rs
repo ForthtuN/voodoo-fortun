@@ -308,6 +308,12 @@ pub(crate) fn adaptive_holding() -> bool {
     framepace::ADAPTIVE_HOLDING.load(Ordering::Relaxed)
 }
 
+// The first generated present can itself depend on an unheld flip. Keep both
+// holds suspended through startup, menu pauses and transient 1x samples.
+fn generation_owns_flip(layer_effective: bool, xess_presents: bool, observed: bool) -> bool {
+    layer_effective || xess_presents || observed
+}
+
 /// Effective base interval at the last wait, or zero before the first wait.
 pub(crate) fn interval_us() -> u32 {
     INTERVAL_US.load(Ordering::Relaxed)
@@ -745,7 +751,11 @@ pub(crate) extern "system" fn wait(
         let previous = clock.last[index];
         let timer = clock.timer_at(now);
         let interval = timer.interval;
-        let generating = kind == FLIP && crate::dlssfg::OBSERVED.generating();
+        let generating = kind == FLIP && generation_owns_flip(
+            crate::dlssfg::generator_effective(),
+            crate::xefg::presents(),
+            crate::dlssfg::OBSERVED.generating(),
+        );
         let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
             VBLANK_HOLD_NS.load(Ordering::Relaxed)
         } else {
@@ -1014,6 +1024,34 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, timer.pacer.as_ref().unwrap()));
         old_sample.released(timer.clocks[FLIP as usize].start);
         assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::from_micros(930));
+    }
+
+    #[test]
+    fn effective_generation_owns_flips_before_and_between_generated_presents() {
+        let start = Instant::now();
+        for (layer, xess) in [(true, false), (false, true)] {
+            let mut timer = Timer::new(start, SIXTIETH, 0);
+            let mut last = 0;
+            let mut now = start;
+            // Startup, a generated present, a pause or 1x drop, then resume.
+            for observed in [false, true, false, true] {
+                let generating = generation_owns_flip(layer, xess, observed);
+                let plan = flip_with_generation(&mut timer, now, last, SIXTIETH, ADAPTIVE, generating);
+                assert!(timer.pacer.is_none());
+                last = plan.tick;
+                now += plan.planned;
+            }
+        }
+    }
+
+    #[test]
+    fn off_or_fallen_back_generation_releases_flips_after_the_last_observation() {
+        assert!(generation_owns_flip(false, false, true));
+        let start = Instant::now();
+        let mut timer = Timer::new(start, SIXTIETH, 0);
+        let generating = generation_owns_flip(false, false, false);
+        flip_with_generation(&mut timer, start, 0, SIXTIETH, ADAPTIVE, generating);
+        assert!(timer.pacer.is_some());
     }
 
     #[test]

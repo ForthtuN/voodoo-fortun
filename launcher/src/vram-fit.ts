@@ -108,8 +108,8 @@ export function renderFitBar(fit: ConfigFit, open = false): string {
   </section>`
 }
 
-// Try a smaller texture adjustment before changing profiles. Keep the tier and frame generation
-// whenever possible and commit the whole trim as one undoable settings batch.
+// Turn optional extras off, then try a smaller texture adjustment, before changing profiles.
+// Keep the tier and frame generation whenever possible and commit the whole trim as one undoable settings batch.
 function lowerTier(fit: ConfigFit) {
   const presets = graphicsPresets()
   const active = presets.findIndex(matchesPreset)
@@ -122,8 +122,8 @@ function lowerTier(fit: ConfigFit) {
     { ...fitValues(), ...edit.settings }, state.vramObserved)
   let result = fit
   for (const action of fit.trim_actions) {
-    if (action.key !== 'texture_detail') continue
-    edit.settings.texture_detail = action.value
+    if (!['neural_rendering', 'ray_reconstruction', 'frame_warp', 'texture_detail'].includes(action.key)) continue
+    edit.settings[action.key] = action.value
     if (measure().verdict !== 'over') return edit
   }
   delete edit.settings.texture_detail

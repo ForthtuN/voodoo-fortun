@@ -143,11 +143,26 @@ fn target_for(budget: u64, headroom: u64) -> u64 {
     budget.saturating_sub((budget / 32).max(MARGIN_LEAST)).saturating_sub(headroom)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Exercise real budget consumers without changing the process-wide FG settings.
+    pub(super) static TEST_GENERATED_EACH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 fn configured_fg_headroom() -> u64 {
+    #[cfg(test)]
+    if let Some(generated) = TEST_GENERATED_EACH.get() {
+        return fg_headroom(generated);
+    }
     fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
 }
 
 impl Figures {
+    /// Target after the ordinary budget margin, before reserving FG burst room.
+    pub(crate) fn base_target(&self) -> u64 {
+        target_for(self.budget, 0)
+    }
+
     /// The usual margin plus burst room at the configured rate, even when
     /// a menu temporarily stops generation. XeSS reports its SDK-clamped count.
     pub(crate) fn target(&self) -> u64 {

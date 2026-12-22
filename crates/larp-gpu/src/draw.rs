@@ -5776,6 +5776,14 @@ impl HeapPassGate {
         }
     }
 
+    // A pass can finish after the fast check. Read the owner before
+    // rechecking completion so a closer that sees the next owner also
+    // sees what its predecessor finished. Some(0) means no current owner.
+    fn pending_owner(&self, stamp: u64) -> Option<u64> {
+        let active = self.in_flight.load(Ordering::Acquire);
+        (self.completed.load(Ordering::Acquire) < stamp).then_some(active)
+    }
+
     fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
         loop {
             if self.completed.load(Ordering::Acquire) >= stamp {
@@ -5796,7 +5804,9 @@ impl HeapPassGate {
                 self.in_flight.store(stamp, Ordering::Release);
                 return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
             }
-            let active = self.in_flight.load(Ordering::Acquire);
+            let Some(active) = self.pending_owner(stamp) else {
+                return PassTurn::Done;
+            };
             if active >= stamp {
                 // SAFETY: `in_flight` and `active` are live aligned 8-byte values.
                 unsafe {
@@ -5907,6 +5917,29 @@ mod heap_pass_tests {
             for wait in [false, true] {
                 assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
             }
+        }
+    }
+
+    #[test]
+    fn a_later_owner_only_delays_unfinished_stamps() {
+        for finish in [false, true] {
+            let gate = HeapPassGate::new();
+            let old = start(&gate, 7);
+            assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+            assert_eq!(gate.pending_owner(7), Some(7));
+
+            // The closer paused after seeing the debt, before reading the owner.
+            if finish {
+                old.finish();
+            } else {
+                drop(old);
+            }
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(0) });
+            let next = start(&gate, 8);
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(8) });
+            assert_eq!(gate.pending_owner(8), Some(8));
+            next.finish();
+            assert_eq!(gate.pending_owner(7), None);
         }
     }
 
@@ -11353,6 +11386,33 @@ impl State {
             crate::rr::note_hit_distance(resource);
         }
     }
+
+    /// Right after an indirect dispatch of `p` (the title makes no other of it): the water its ray
+    /// prepass read goes to Ray Reconstruction's guides ([`crate::rr::water`]).
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.indirect.rr_water
+            && crate::rr::wants_water()
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The two textures the water ray prepass reads, each by its first mip and plane. Views of
+    /// memory are none of these.
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table + offset * 4)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 => Some(r),
+            _ => None,
+        };
+        Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -13300,6 +13360,11 @@ impl State {
         note_shape_mismatch(uav, base_shape, actual);
         // A view made just now that shows another shape (e.g. a placeholder
         // for a view the host could not make yet): resolve again next bind.
+        // Nothing names the slot of a placeholder: without this every bind would take another.
+        // A real view's slot can be found by its key, and earlier draws may already name it.
+        if made != HeldViewKind::Made {
+            self.return_single(heap_key, slot);
+        }
         self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out)
     }
 
@@ -16071,6 +16136,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            self.keep_rr_water(list, p);
         } else {
             inc_drawn();
         }
@@ -20010,6 +20076,42 @@ mod tests {
             assert_eq!(state.singles.remaining, 13..13);
         }
         assert_eq!(state.bundle_slots.run(7, 2), Some(41));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn rebinding_a_mismatched_view_takes_no_new_slot() {
+        let list = crate::host::host().expect("D3D12 host").new_list().unwrap();
+        let heap = crate::descriptor::test_view_heap();
+        let host = heap.host().expect("D3D12 view heap");
+        let record = crate::descriptor::Record { i: 1, generation: 1, carried: [0; 5] };
+        let bind = |state: &mut State| {
+            // A null 2D view where the shader declares an array.
+            state.promoted_table_view_fallback(
+                &list, host, 7, &record, 7, 7, ResourceType::Srv, false, false, false, true, false,
+                Some(Box::new(View::Shader(0, None))), &mut true,
+            ).unwrap()
+        };
+        // The slot comes from a batch of singles, then from a bundle's tail.
+        for reserved in [0, 3] {
+            let mut state = State::default();
+            assert_eq!(state.bundle_run(7, host, reserved).is_some(), reserved != 0);
+            let first = bind(&mut state);
+            assert_eq!(host.slot_shape(first.0), 7);
+            let left = [&state.singles, &state.bundle_slots].map(|s| s.remaining.clone());
+            for _ in 0..100 {
+                assert_eq!(bind(&mut state), first);
+                assert_eq!(host.slot_shape(first.0), 7);
+            }
+            assert_eq!([&state.singles, &state.bundle_slots].map(|s| s.remaining.clone()), left);
+            assert_eq!(state.dynamic.len(), 1);
+            for (_, first, n) in state.dynamic.drain(..) {
+                host.release(first, n);
+            }
+        }
+        list.close();
+        list.release();
     }
 
     #[test]
