@@ -1,0 +1,31 @@
+diff --git a/crates/larp-gpu/src/heapfeed/direct.rs b/crates/larp-gpu/src/heapfeed/direct.rs
+index 8d4b1fd9..2e135109 100644
+--- a/crates/larp-gpu/src/heapfeed/direct.rs
++++ b/crates/larp-gpu/src/heapfeed/direct.rs
+@@ -1114,7 +1114,7 @@ mod sharded_tests {
+         start(HEAP, card.as_ptr() as usize, true);
+         let range = (base + 16, base + HEAP - 16);
+         let mine = Mutex::new(shard());
+-        assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), OWN.1 - OWN.0);
++        assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), (OWN.1 - OWN.0, true));
+         assert_eq!(FLIPS.load(Ordering::Relaxed), 1);
+         assert!(mine.lock().unwrap().queued.is_empty());
+         for (i, &byte) in card.iter().enumerate() {
+@@ -1128,7 +1128,7 @@ mod sharded_tests {
+         const SMALL_OWN: (usize, usize) = (5000, 6000);
+         let announce = || {
+             let range = (base + SMALL.0, base + SMALL.1);
+-            assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), SMALL_OWN.1 - SMALL_OWN.0);
++            assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), (SMALL_OWN.1 - SMALL_OWN.0, true));
+         };
+         let flip_small = || cards_own(&[(base + SMALL_OWN.0, base + SMALL_OWN.1)]);
+         let at = |i: usize| (card.as_ptr() as usize + i) as *mut u8;
+@@ -1171,7 +1171,7 @@ mod sharded_tests {
+             *held = shard();
+             held
+         };
+-        assert_eq!(stage_pieces(held, 0, base, &[range], Event::WriteBack, SMALL_MAX), OWN.1 - OWN.0);
++        assert_eq!(stage_pieces(held, 0, base, &[range], Event::WriteBack, SMALL_MAX), (OWN.1 - OWN.0, true));
+         assert_eq!(FLIPS.load(Ordering::Relaxed), 2);
+         let queued = std::mem::take(&mut shards()[0].lock().unwrap().queued);
+         let ranges: Vec<_> = queued.iter().map(|q| (q.at as usize, (q.at + q.len) as usize)).collect();

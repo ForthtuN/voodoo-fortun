@@ -65,12 +65,38 @@ jobs:
           try {
             foreach ($test in $tests) {
               $log = Join-Path $env:RUNNER_TEMP "fortun-test-$test.log"
-              cargo "+$tc" test --locked -p larp-gpu --lib $test -- --test-threads=1 *> $log
+              cargo "+$tc" test --locked --message-format=json -p larp-gpu --lib $test -- --test-threads=1 *> $log
               $exitCode = $LASTEXITCODE
               if ($exitCode -ne 0 -or -not (Select-String -Quiet -LiteralPath $log -Pattern '^test result: ok\. 1 passed; 0 failed;')) {
-                $codes = @(Select-String -LiteralPath $log -Pattern '\b(?:E[0-9]{4}|LNK[0-9]{4}|MSB[0-9]{4})\b|assertion .+? failed|could not compile' -AllMatches |
-                  ForEach-Object { $_.Matches.Value -replace '^assertion .* failed$', 'assertion failed' } | Sort-Object -Unique)
-                throw "GPU regression $test failed or did not run exactly once (exit=$exitCode; $($codes -join ', '))."
+                # Never echo rendered diagnostics, source excerpts, absolute paths or untrusted message text.
+                $seen = [Collections.Generic.HashSet[string]]::new()
+                $primitive = '(?:bool|usize|isize|[ui](?:8|16|32|64|128)|f(?:32|64)|char|str)'
+                $safeType = '^(?:' + $primitive + '|\((?:' + $primitive + '(?:, ' + $primitive + ')*)?\))$'
+                foreach ($line in [IO.File]::ReadLines($log)) {
+                  if (!$line.StartsWith('{')) { continue }
+                  try { $item = ConvertFrom-Json -AsHashtable -InputObject $line -ErrorAction Stop } catch { continue }
+                  if ($item.reason -cne 'compiler-message' -or $item.message.level -cne 'error') { continue }
+                  $d = $item.message; $code = [string]$d.code.code
+                  if ($code -cnotmatch '^E[0-9]{4}$') { continue }
+                  $detail = $code
+                  foreach ($span in $d.spans) {
+                    if (!$span.is_primary) { continue }
+                    $path = ([string]$span.file_name).Replace('\','/')
+                    if ($path -cmatch '^(?:crates|apps|launcher|third-party)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs$' -and [int]$span.line_start -gt 0) {
+                      $detail += " ${path}:$($span.line_start)"
+                    }
+                    break
+                  }
+                  foreach ($label in (@($d.spans.label) + @($d.children.message))) {
+                    if ([string]$label -cmatch 'expected `([^`]+)`, found `([^`]+)`') {
+                      $want = $Matches[1]; $got = $Matches[2]
+                      if ($want -cmatch $safeType -and $got -cmatch $safeType) { $detail += " expected $want; found $got"; break }
+                    }
+                  }
+                  if ($seen.Add($detail)) { Write-Host $detail }
+                  if ($seen.Count -ge 10) { break }
+                }
+                throw "GPU regression $test failed or did not run exactly once (exit=$exitCode)."
               }
               Write-Host "Passed exactly once: $test"
             }
