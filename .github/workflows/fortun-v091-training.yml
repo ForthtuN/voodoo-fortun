@@ -1,0 +1,40 @@
+name: FortuN 0.9.1 instrumented training runtime
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  training:
+    permissions:
+      contents: read
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Reconstruct the same reviewed candidate that passed nine GPU regressions
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          if ((git rev-parse 'HEAD:review/v091-fortun/manifest.json') -cne '89e784d3328fe25efc08d02c08586af61023cb2f') { throw 'Wrong training candidate manifest.' }
+          python -B .github/scripts/fortun_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Build and verify the separate instrumented executable
+        run: ./.github/scripts/fortun_training.ps1
+
+      - name: Deliver only the training executable and provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fortun-v091-training-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fortun-training-delivery/vodka-training.exe
+            ${{ runner.temp }}/fortun-training-delivery/PGO-TRAINING.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
