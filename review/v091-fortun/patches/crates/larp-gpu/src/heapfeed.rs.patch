@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
-index f5e32ded..8b83387a 100644
+index f5e32ded..21011ec6 100644
 --- a/crates/larp-gpu/src/heapfeed.rs
 +++ b/crates/larp-gpu/src/heapfeed.rs
 @@ -861,7 +861,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
@@ -332,7 +332,7 @@ index f5e32ded..8b83387a 100644
                          pending[n] = Some(p);
                          n += 1;
                          i += 1;
-@@ -2286,11 +2441,16 @@ fn stage_pieces(
+@@ -2286,15 +2441,23 @@ fn stage_pieces(
                  p.take();
              }
          }
@@ -342,15 +342,27 @@ index f5e32ded..8b83387a 100644
 +            drop_unconsumed(made.take());
 +        }
          if let Some(w) = want {
-+            if growth_recheck(coordinate, &w, &mut growth, &SHARD_ARENA_GROWTH[index]) { continue; }
-             match w.make() {
-                 Some(m) => made = Some(m),
-                 None => {
-+                    drop(growth.take());
-                     no_upload_memory();
-                     return refused;
+-            match w.make() {
+-                Some(m) => made = Some(m),
+-                None => {
+-                    no_upload_memory();
+-                    return refused;
++            if !growth_recheck(coordinate, &w, &mut growth, &SHARD_ARENA_GROWTH[index]) {
++                match w.make() {
++                    Some(m) => made = Some(m),
++                    None => {
++                        drop(growth.take());
++                        no_upload_memory();
++                        return refused;
++                    }
                  }
-@@ -2303,6 +2463,8 @@ fn stage_pieces(
+             }
++            // Both the gate wait and allocation ran outside the shard lock.
++            // Recompute card ownership only for the not-yet-staged suffix.
+             let left = &pieces[i..];
+             let (from, to) = (left[0].0, left[left.len() - 1].1);
+             if let Some(now) = own_split(from, to) {
+@@ -2303,6 +2466,8 @@ fn stage_pieces(
                  pieces = &split;
                  i = 0;
              }
@@ -359,7 +371,7 @@ index f5e32ded..8b83387a 100644
          }
      }
      refused
-@@ -2518,6 +2680,12 @@ fn waited_long(waited: std::time::Duration) {
+@@ -2518,6 +2683,12 @@ fn waited_long(waited: std::time::Duration) {
      });
  }
  
@@ -372,7 +384,7 @@ index f5e32ded..8b83387a 100644
  /// No upload memory could be made for a range of the heap: it did not go
  /// up (said once).
  fn no_upload_memory() {
-@@ -2572,7 +2740,10 @@ fn first_fill<E>(
+@@ -2572,7 +2743,10 @@ fn first_fill<E>(
  /// could be had for it (the heap is then not fed), or if another fill came
  /// first.
  pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
@@ -383,7 +395,7 @@ index f5e32ded..8b83387a 100644
      let (start, end) = (start as usize, (start + len) as usize);
      let version = mapped_fill(shadow, start, end - start);
      let mut made: Option<Made> = None;
-@@ -2580,7 +2751,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
+@@ -2580,7 +2754,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
          let mut feed = feed();
          if feed.heap.is_some() {
              drop(feed);
@@ -392,7 +404,7 @@ index f5e32ded..8b83387a 100644
              return false;
          }
          #[cfg(feature = "diagnostics")]
-@@ -2588,7 +2759,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
+@@ -2588,7 +2762,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
              feed.model = Some(vec![0; end - start]);
          }
          let filled = match first_fill(version, feed.before_fill, direct::post_cut(), || {
@@ -401,7 +413,7 @@ index f5e32ded..8b83387a 100644
          }) {
              Ok(filled) => filled,
              Err(want) => {
-@@ -2597,7 +2768,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
+@@ -2597,7 +2771,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                      feed.model = None;
                  }
                  drop(feed);
@@ -410,7 +422,7 @@ index f5e32ded..8b83387a 100644
                  let Some(m) = want.make() else {
                      no_upload_memory();
                      return false;
-@@ -2630,7 +2801,8 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
+@@ -2630,7 +2804,8 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
          RANGE[0].store(start as u64, Ordering::Release);
          RANGE[1].store(end as u64, Ordering::Release);
          drop(feed);
@@ -420,7 +432,7 @@ index f5e32ded..8b83387a 100644
          tracing::info!(
              "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
               title's announcements; nothing compared, nothing fetched back, no guards"
-@@ -2788,15 +2960,19 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2788,15 +2963,19 @@ pub fn written(address: usize, len: usize, event: Event) {
          return;
      }
      let end = address.saturating_add(len);
@@ -441,7 +453,7 @@ index f5e32ded..8b83387a 100644
      // Whether this announcement is counted among those refused in part.
      let mut refused = false;
      // `LARP_HEAP_DIRECT` without the shards: ranges taken for writing in
-@@ -2808,7 +2984,8 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2808,7 +2987,8 @@ pub fn written(address: usize, len: usize, event: Event) {
          let Some(heap) = &feed.heap else {
              feed.before_fill = feed.before_fill.wrapping_add(1);
              drop(feed);
@@ -451,7 +463,7 @@ index f5e32ded..8b83387a 100644
              count(DROPPED, 1);
              count(DROPPED + 1, len as u64);
              return;
-@@ -2820,7 +2997,7 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2820,7 +3000,7 @@ pub fn written(address: usize, len: usize, event: Event) {
              let pieces = outside(from, to, &feed.cards_own);
              let mut kept = 0;
              for (a, b) in pieces {
@@ -460,7 +472,7 @@ index f5e32ded..8b83387a 100644
                      Ok(direct) => direct,
                      Err(want) => {
                          wanted = Some((want, a));
-@@ -2828,7 +3005,7 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2828,7 +3008,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                      }
                  };
                  if !direct {
@@ -469,7 +481,7 @@ index f5e32ded..8b83387a 100644
                          Ok(()) => {}
                          Err(want) => {
                              wanted = Some((want, a));
-@@ -2836,6 +3013,10 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2836,6 +3016,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                          }
                      }
                  }
@@ -480,7 +492,7 @@ index f5e32ded..8b83387a 100644
                  {
                      kept += b - a;
                      count(2 * event as usize, 1);
-@@ -2879,16 +3060,26 @@ pub fn written(address: usize, len: usize, event: Event) {
+@@ -2879,16 +3063,26 @@ pub fn written(address: usize, len: usize, event: Event) {
              in_place.clear();
          }
          // Made for a range that came out otherwise: dropped unlocked.
@@ -510,7 +522,7 @@ index f5e32ded..8b83387a 100644
      }
  }
  
-@@ -3833,6 +4024,13 @@ pub(crate) fn report(frames: f64) {
+@@ -3833,6 +4027,13 @@ pub(crate) fn report(frames: f64) {
  /// queue was sent, and the submissions put behind it: `crate::host`
  /// `copy_line`.)
  pub(crate) fn line(frames: f64) {
@@ -524,7 +536,7 @@ index f5e32ded..8b83387a 100644
      let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
      for shard in shards() {
          let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
-@@ -4002,18 +4200,26 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+@@ -4002,18 +4203,26 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
      }
      let mut queued = SPARE.take();
      let mut made = None;
@@ -553,7 +565,7 @@ index f5e32ded..8b83387a 100644
                  no_upload_memory();
                  // Leave the unflushed writes buffered for the next drain.
                  let guard = feed();
-@@ -4035,7 +4241,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+@@ -4035,7 +4244,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
      held.finish();
      let Some((heap_start, buffer)) = heap_info else {
          drop(sc);
@@ -562,7 +574,7 @@ index f5e32ded..8b83387a 100644
          writers_done(generation);
          SPARE.set(queued);
          return;
-@@ -4164,7 +4370,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+@@ -4164,7 +4373,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
          publish_queued();
      }
      drop(sc);
@@ -571,7 +583,7 @@ index f5e32ded..8b83387a 100644
      writers_done(generation);
      if queued.is_empty() {
          CHUNKS.set(chunks);
-@@ -5399,6 +5605,45 @@ mod coalesce_tests {
+@@ -5399,6 +5608,45 @@ mod coalesce_tests {
  mod tests {
      use super::*;
  

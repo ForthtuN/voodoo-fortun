@@ -21,11 +21,32 @@ jobs:
   portable:
     if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
     runs-on: windows-2022
+    environment: fortun-pgo
     timeout-minutes: 150
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Read exact profile from an unpublished draft (no release writes)
+        env:
+          # Optional protected-environment credential: push-authorized actor,
+          # this repository only, Contents:read. Never grant the job write.
+          GH_TOKEN: ${{ secrets.FORTUN_DRAFT_READ_TOKEN || github.token }}
+          DRAFT_TAG: ${{ inputs.profile_draft_tag }}
+          DRAFT_ASSET: ${{ inputs.profile_asset }}
+        run: |
+          # First step: only GitHub's installed CLI, before checkout or any repository code.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          if ($env:DRAFT_TAG -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$' -or
+              $env:DRAFT_ASSET -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.profdata$') { throw 'Invalid draft selector.' }
+          $info = gh release view $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $info.isDraft -or $info.tagName -cne $env:DRAFT_TAG) { throw 'Draft not visible. Verify the tag and protected environment credential FORTUN_DRAFT_READ_TOKEN, limited to a push-authorized actor, this repository, and Contents:read. No public fallback.' }
+          $assets = @($info.assets | Where-Object name -CEQ $env:DRAFT_ASSET)
+          if ($assets.Count -ne 1 -or $assets[0].size -le 0 -or $assets[0].size -gt 2GB) { throw 'Expected one bounded exact profile asset.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
+          gh release download $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:DRAFT_ASSET --output $dest
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest).Hash -cne 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12') { throw 'Cannot access the exact pinned profile.' }
+
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
@@ -33,25 +54,8 @@ jobs:
 
       - name: Materialize reviewed source in a separate clean Git checkout
         run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
           python -B .github/scripts/fortun_reconstruct.py
           if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
-
-      - name: Read exact profile from an unpublished draft (no release writes)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_TAG: ${{ inputs.profile_draft_tag }}
-          DRAFT_ASSET: ${{ inputs.profile_asset }}
-        run: |
-          if ($env:DRAFT_TAG -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$' -or
-              $env:DRAFT_ASSET -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.profdata$') { throw 'Invalid draft selector.' }
-          $info = gh release view $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or -not $info.isDraft -or $info.tagName -cne $env:DRAFT_TAG) { throw 'Cannot read this unpublished draft using the repo-scoped read-only token. Stop; verify tag and owner-approved draft access. Never publish or upload the profile as a workflow artifact.' }
-          $assets = @($info.assets | Where-Object name -CEQ $env:DRAFT_ASSET)
-          if ($assets.Count -ne 1 -or $assets[0].size -le 0 -or $assets[0].size -gt 2GB) { throw 'Expected one bounded exact profile asset.' }
-          $dest = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
-          gh release download $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:DRAFT_ASSET --output $dest
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest).Hash -cne 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12') { throw 'Cannot access the exact pinned profile.' }
 
       - name: Fetch and authenticate the official shader archive
         run: |
@@ -75,7 +79,7 @@ jobs:
           rustc "+$tc" .github/scripts/fortun_rustc.rs -o "$env:RUNNER_TEMP/fortun-rustc.exe"
           if ($LASTEXITCODE) { throw 'Cannot prepare compiler witness.' }
 
-      - name: Compile the standalone GPU test harness and run six changed-policy regressions
+      - name: Compile the standalone GPU test harness and run the changed-policy regressions
         run: |
           $tc = '1.98.1-x86_64-pc-windows-msvc'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'fortun-gpu-tests'
@@ -83,7 +87,8 @@ jobs:
           $env:CARGO_PROFILE_TEST_DEBUG = '0'
           $tests = @('wait_source_follows_record_layout', 'v33_lookahead_no_prior_and_second_optional_fallback',
             'fast_pressure_evicts_parked_card_only', 'trace_destination_preserves_the_warm_manifest',
-            'slab_growth_and_in_flight_capacity_are_priced_once', 'unavailable_reporting_sample_preserves_counts_until_a_successful_report')
+            'slab_growth_and_in_flight_capacity_are_priced_once', 'unavailable_reporting_sample_preserves_counts_until_a_successful_report',
+            'report_keeps_both_halves_of_a_split_scratch_event', 'growth_recheck_resumes_at_failed_cursor_with_current_ranges_and_bytes')
           Push-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'fortun-source')
           try {
             foreach ($test in $tests) {

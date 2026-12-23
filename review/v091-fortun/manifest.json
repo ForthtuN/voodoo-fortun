@@ -1,7 +1,7 @@
 {
   "upstream": "https://git.gtahub.st/skuza/vodka",
   "base_commit": "b97d1a94dc5a3dd8f063efb51b03c734fbf9af59",
-  "local_candidate_commit": "0072ef54171aedd337b591c6b62eec75d2e6c8af",
+  "local_candidate_commit": "0dc7d95118c08a03620231dbb9c8b0ffefbfb32d",
   "excluded": [
     "FORTUN-V091-LOCAL.md (private local notes, not runtime code)"
   ],
@@ -130,8 +130,8 @@
     {
       "path": "crates/larp-gpu/src/heapfeed.rs",
       "status": "M",
-      "candidate_blob": "8b83387a7d94a95db465faf5cbf3bb78c3b70035",
-      "review_blob": "088452d37e94beb74f613975d8255d0fbdf3d412"
+      "candidate_blob": "21011ec66947b57dbe20c573b728145a86bbfeb6",
+      "review_blob": "658450b0e41d0455431ce3b47e33f3bbbf7cecb8"
     },
     {
       "path": "crates/larp-gpu/src/heaps.rs",
@@ -148,8 +148,8 @@
     {
       "path": "crates/larp-gpu/src/host/scratch_budget.rs",
       "status": "A",
-      "candidate_blob": "69f50dec7cbecbcd977783e6158aac5aca695a19",
-      "review_blob": "69f50dec7cbecbcd977783e6158aac5aca695a19"
+      "candidate_blob": "84ef13f8f77aa11d5179326b5e4d0f2c7cb26419",
+      "review_blob": "84ef13f8f77aa11d5179326b5e4d0f2c7cb26419"
     },
     {
       "path": "crates/larp-gpu/src/lib.rs",
@@ -214,8 +214,8 @@
     {
       "path": "crates/larp-gpu/src/placedrt.rs",
       "status": "A",
-      "candidate_blob": "c29d54a562dc39ac62c987810e0df9b66604c717",
-      "review_blob": "c29d54a562dc39ac62c987810e0df9b66604c717"
+      "candidate_blob": "3d557e3feab9253502e5fb16f55c01f5a09ccb1c",
+      "review_blob": "3d557e3feab9253502e5fb16f55c01f5a09ccb1c"
     },
     {
       "path": "crates/larp-gpu/src/poolheap.rs",
@@ -226,8 +226,8 @@
     {
       "path": "crates/larp-gpu/src/resource.rs",
       "status": "M",
-      "candidate_blob": "20399b3619d8347a3d720c968a96ed544629cdb4",
-      "review_blob": "b5e5b618ef5dfdb691c0ad3f0f03ebac9b7d9d9b"
+      "candidate_blob": "8d63633d47c7ef913729172d41a082463122e98b",
+      "review_blob": "1d9bff8ce6437fe449a7cc89dba3b421c0143f7a"
     },
     {
       "path": "crates/larp-gpu/src/staging.rs",

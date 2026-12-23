@@ -105,7 +105,7 @@ const INIT_US: usize = 3;
 const INIT_US_MAX: usize = 4;
 
 /// A texture [`make`] placed, and its heap, which the texture holds: the
-/// caller counts the heap and sets its residency priority.
+/// heap is already accounted for; the caller sets its residency priority.
 pub(crate) struct Placed {
     pub(crate) texture: ID3D12Resource,
     pub(crate) heap: ID3D12Heap,
@@ -115,7 +115,8 @@ pub(crate) struct Placed {
 /// same) in host layout `layout`, with clear value `clear` and castable to
 /// `casts`, as `host_texture` would make it committed, placed at offset 0 of a heap of
 /// its own and initialised. `None`: a step was refused (warned once,
-/// counted) and nothing is left made.
+/// counted). If submitted work cannot be confirmed complete, its texture and
+/// accounted heap remain alive to avoid releasing storage still in use.
 pub(crate) fn make(
     host: &crate::host::Host,
     device: &ID3D12Device10,
@@ -128,7 +129,12 @@ pub(crate) fn make(
     let made = if ready(&host.device) {
         let castable = crate::poolheap::castable_info(host, plain, casts);
         place(device, plain, desc1, layout, clear, casts, castable)
-            .and_then(|p| init(&host.device, &p.texture, layout).map(|()| p))
+            .and_then(|p| {
+                // Charge the actual heap for its COM lifetime, including the
+                // failure path that keeps an unconfirmed submission alive.
+                crate::hostmem::heap(crate::hostmem::Pool::Textures, &p.heap);
+                init(&host.device, &p.texture, layout).map(|()| p)
+            })
     } else {
         Err(("Init", E_FAIL.into()))
     };

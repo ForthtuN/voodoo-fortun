@@ -22,14 +22,20 @@ pub(super) fn note(event: usize, count: u64, bytes: u64) {
 }
 
 pub(super) fn report() {
-    let [card, pc, denied, shed] = EVENTS.each_ref().map(|e| e.each_ref().map(|v| v.swap(0, Ordering::Relaxed)));
-    if card[0] | pc[0] | denied[0] | shed[0] != 0 {
+    let sample = EVENTS.each_ref().map(|e| e.each_ref().map(|v| v.swap(0, Ordering::Relaxed)));
+    // A concurrent note can split its count and bytes across adjacent reports.
+    if has_sample(&sample) {
+        let [card, pc, denied, shed] = sample;
         tracing::info!(
             card_count=card[0], card_bytes=card[1], pc_count=pc[0], pc_bytes=pc[1],
             denied_count=denied[0], denied_bytes=denied[1], shed_count=shed[0], shed_bytes=shed[1],
             "Heap scratch VRAM budget"
         );
     }
+}
+
+fn has_sample(sample: &[[u64; 2]; 4]) -> bool {
+    sample.iter().flatten().any(|&value| value != 0)
 }
 
 fn hold_has_ram(available: Option<u64>, size: u64) -> bool {
@@ -186,6 +192,13 @@ mod tests {
         assert_eq!(p.take(SCRATCH_FIRST), None);
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,4)));
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,2)));
+    }
+
+    #[test]
+    fn report_keeps_both_halves_of_a_split_scratch_event() {
+        assert!(!has_sample(&[[0; 2]; 4]));
+        assert!(has_sample(&[[0,0], [1,0], [0,0], [0,0]]));
+        assert!(has_sample(&[[0,0], [0,32], [0,0], [0,0]]));
     }
 
     #[test]
