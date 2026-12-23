@@ -1,0 +1,12 @@
+diff --git a/crates/larp-hle/src/modules/lifecycle.rs b/crates/larp-hle/src/modules/lifecycle.rs
+index fdcf3228..1327d6a7 100644
+--- a/crates/larp-hle/src/modules/lifecycle.rs
++++ b/crates/larp-hle/src/modules/lifecycle.rs
+@@ -333,6 +333,7 @@ fn end() {
+     // Compiled host pipelines kept for the next run.
+     larp_gpu::pipeline::save_pipeline_cache();
+     larp_gpu::dlss::nr::clean_exit(0);
++    larp_core::flush_pgo_profile();
+     let switch = std::env::var_os("LARP_CLEAN_EXIT");
+     let wine = larp_gpu::runs_under_wine();
+     // Even without generated frames, Streamline may own the swap chain.

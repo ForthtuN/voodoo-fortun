@@ -1,0 +1,13 @@
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 12c902ba..173a0f39 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -4,6 +4,8 @@
+ 
+ use std::sync::OnceLock;
+ 
++mod heap_v341;
++pub(crate) use heap_v341::*;
+ /// Default-on switches with all four explicit off words. Older flags using
+ /// `env_bool` retain their original `0` / `off` semantics.
+ pub(crate) fn default_on_flag(asked: Option<&str>) -> bool {

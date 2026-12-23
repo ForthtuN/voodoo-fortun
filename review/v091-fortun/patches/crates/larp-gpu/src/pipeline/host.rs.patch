@@ -1,0 +1,57 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 3367e336..694b35e5 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1604,16 +1604,23 @@ impl HostPipeline {
+                 s.translated()
+             }
+         }
++        let translating = crate::pipeline::make::stall_stage_start();
+         let mut can_fallback = false;
+         for (i, &(s, _, masked)) in stages.iter().enumerate() {
+-            let selected = translation(s, masked, fallback, lean.of(i))?;
++            let Some(selected) = translation(s, masked, fallback, lean.of(i)) else {
++                crate::pipeline::make::stall_stage_end(translating, "translation", "unavailable");
++                return None;
++            };
+             can_fallback |= lean.can_fallback(fallback, i, masked, selected.replaced);
+         }
++        crate::pipeline::make::stall_stage_end(translating, "translation", "including shared shader waits");
++        let emitting = crate::pipeline::make::stall_stage_start();
+         let mut dxils: Vec<Option<Arc<[u8]>>> = stages
+             .iter()
+             .enumerate()
+             .map(|(i, &(s, _, quad))| s.dxil_bytes_for(quad, fallback, lean.of(i)))
+             .collect();
++        crate::pipeline::make::stall_stage_end(emitting, "dxil", "including shared shader waits");
+         if dxils.iter().any(Option::is_none) {
+             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+             return None;
+@@ -1654,6 +1661,7 @@ impl HostPipeline {
+         if compute.is_none() && g.is_none() {
+             return refuse("graphics state not kept (plain description)", shaders);
+         }
++        let root_preparing = crate::pipeline::make::StallStage::begin("root_prepare");
+         let host = host()?;
+         let any_stage_stores = stages
+             .iter()
+@@ -2094,6 +2102,7 @@ impl HostPipeline {
+         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+         let root_dwords = root_param_dwords(&params);
+         let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
++        drop(root_preparing);
+         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+             if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
+                 let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();
+@@ -2116,7 +2125,10 @@ impl HostPipeline {
+             }
+             return refuse("root signature still exceeds 64 DWORDs", shaders);
+         }
+-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
++        let rooting = crate::pipeline::make::stall_stage_start();
++        let root_result = root_signature(&host.device, &params, &samplers, flags);
++        crate::pipeline::make::stall_stage_end(rooting, "root_signature", "");
++        let (root, root_blob) = match root_result {
+             Ok(root) => root,
+             Err(e) if can_fallback => {
+                 tracing::warn!(

@@ -1,0 +1,139 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 55dbd266..98126cd4 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2461,6 +2461,13 @@ fn streamline_off(next: Option<Generator>) {
+     SL_EACH.store(0, Relaxed);
+     GENERATED_EACH.store(0, Relaxed);
+     RUNNING.store(0, Relaxed);
++    if crate::host::stall_diagnostics() && let Some(side) = held(&SL_SIDE).as_ref() {
++        // Observe only; the upstream present path owns fence retirement.
++        let completed = unsafe { side.fence.GetCompletedValue() };
++        tracing::info!(frame = crate::frame::current(), sent = side.sent, completed,
++            retiring = side.retiring.len(), lists = side.lists.len(),
++            "DLSS-G diagnostic: explicit off, retained side");
++    }
+     invalidate_inputs(true);
+     *held(&SL_EARLIER) = None;
+     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
+@@ -2545,14 +2552,19 @@ fn streamline_frame(
+             count + 1
+         );
+     }
++    let diagnostic = crate::host::stall_diagnostics();
++    let mark = || diagnostic.then(Instant::now);
++    let elapsed_us = |start: Option<Instant>| start.map_or(0, |t| t.elapsed().as_micros() as u64);
++    let frame_started = mark();
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+     let inputs = take_submitted();
+     let frame = crate::reflex::presenting_frame();
+     let mut earlier = held(&SL_EARLIER);
+     let mut side = held(&SL_SIDE);
+-    if let Some(p) = side.as_mut() {
+-        p.reap();
+-    }
++    let completed_before = side.as_mut().map(Presenting::reap);
++    let side_before = if diagnostic {
++        side.as_ref().map(|p| (p.sent, completed_before, p.retiring.len(), p.lists.len()))
++    } else { None };
+     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+     let off = |earlier: &mut Option<SlHistory>, counter: &AtomicU64, reason: &'static str| {
+         counter.fetch_add(1, Relaxed);
+@@ -2560,6 +2572,10 @@ fn streamline_frame(
+         *earlier = None;
+         if SL_WAS_ON.swap(false, Relaxed) {
+             tracing::info!(reason, "DLSS frame generation: paused for frame");
++            if diagnostic {
++                tracing::info!(frame = crate::frame::current(), reflex_frame = frame, reason,
++                    ?side_before, "DLSS-G diagnostic: pause (sent, completed, retiring, lists before frame)");
++            }
+         }
+         crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
+         false
+@@ -2634,9 +2650,13 @@ fn streamline_frame(
+     constants.camera_motion_included = 1;
+     constants.motion_vectors_3d = 0;
+     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
+-    if !crate::streamline::set_constants(frame, &constants) {
++    let constants_started = mark();
++    let constants_ok = crate::streamline::set_constants(frame, &constants);
++    let constants_us = elapsed_us(constants_started);
++    if !constants_ok {
+         return failed(&mut earlier, "set_constants");
+     }
++    let side_started = mark();
+     if side.is_none() {
+         *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
+     }
+@@ -2670,6 +2690,9 @@ fn streamline_frame(
+     let mut field = p.warp_field.take();
+     let mut field_recorded = false;
+     let mut field_failed = false;
++    let side_prepare_us = elapsed_us(side_started);
++    let own_started = mark();
++    let mut tag_us = 0;
+     let ran = p.run(host, |list| {
+         // SAFETY: an open list of ours; the title's picture read where its
+         // layout holds a copy's read or bracketed to where one does; our
+@@ -2738,6 +2761,7 @@ fn streamline_frame(
+             }
+         }
+         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
++        let tag_started = mark();
+         tagged = crate::streamline::tag(
+             frame,
+             list,
+@@ -2762,7 +2786,9 @@ fn streamline_frame(
+                 extent: extent(f.size[0], f.size[1]),
+             }),
+         );
++        tag_us = elapsed_us(tag_started);
+     });
++    let own_us = elapsed_us(own_started);
+     work.bind_private(&p.fence, p.sent, ran);
+     let has_hudless = hudless.is_some();
+     p.retire(Box::new((hudless, inputs.copies.clone())));
+@@ -2804,6 +2830,7 @@ fn streamline_frame(
+         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
+         result
+     };
++    let options_started = mark();
+     let active_count = if focus_regained {
+         let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+             // Focus recovery already cleared the previous view and tried Off.
+@@ -2827,6 +2854,8 @@ fn streamline_frame(
+         };
+         active
+     };
++    let options_us = elapsed_us(options_started);
++    let resumed = diagnostic && !SL_WAS_ON.load(Relaxed);
+     SL_WAS_ON.store(true, Relaxed);
+     if active_count != count {
+         SL_EACH.store(active_count, Relaxed);
+@@ -2841,7 +2870,26 @@ fn streamline_frame(
+     // does: on, asked for 2 or more, yet showing one frame a present for
+     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
+     // next frame), at most SL_STUCK_TRIES times until it shows more again.
++    let state_started = mark();
+     let state = crate::streamline::dlssg_state();
++    let state_us = elapsed_us(state_started);
++    if diagnostic {
++        let total_us = elapsed_us(frame_started);
++        static LAST_SLOW: Mutex<Option<Instant>> = Mutex::new(None);
++        let sample = changed || resumed || focus_regained || (total_us >= 20_000 && LAST_SLOW.try_lock().is_ok_and(|mut last| {
++            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
++                *last = Some(Instant::now());
++                true
++            } else { false }
++        }));
++        if sample {
++            tracing::info!(frame = crate::frame::current(), reflex_frame = frame, changed, resumed, reset, focused,
++                focus_regained, active_count, ?state, total_us, constants_us, side_prepare_us, own_us, tag_us,
++                options_us, state_us, sent = p.sent, ?completed_before,
++                retiring = p.retiring.len(), lists = p.lists.len(),
++                "DLSS-G diagnostic: present preparation (tag nested in own)");
++        }
++    }
+     // This reading covers the preceding interval. Exclude transitions and
+     // record it before F9 applies its post-rearm grace estimate.
+     note_streamline(active_count, continuous, state);
