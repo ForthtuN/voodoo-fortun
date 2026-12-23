@@ -1,7 +1,7 @@
 {
   "upstream": "https://git.gtahub.st/skuza/vodka",
   "base_commit": "b97d1a94dc5a3dd8f063efb51b03c734fbf9af59",
-  "local_candidate_commit": "2c8641cb17b5389f4fcce82dfe80c87eb172f21e",
+  "local_candidate_commit": "0072ef54171aedd337b591c6b62eec75d2e6c8af",
   "excluded": [
     "FORTUN-V091-LOCAL.md (private local notes, not runtime code)"
   ],
@@ -64,8 +64,8 @@
     {
       "path": "crates/larp-gpu/src/cardmem.rs",
       "status": "M",
-      "candidate_blob": "1603080a56be86cce89088f89376b1866fcd1439",
-      "review_blob": "878b31ed46cc500eab00aa916948f2b2bfd96597"
+      "candidate_blob": "280e7adacb456918f57a0b89410abace6cc0d270",
+      "review_blob": "5ae016feb2477e323fb1976c73b4b9c19ac20993"
     },
     {
       "path": "crates/larp-gpu/src/cardmem/heap_budget.rs",

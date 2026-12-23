@@ -1,0 +1,156 @@
+name: FortuN 0.9.1 portable (reviewed, pinned PGO)
+on:
+  workflow_dispatch:
+    inputs:
+      profile_draft_tag:
+        description: Unpublished draft release tag in this repository
+        default: ci-pgo-e08b2945
+        required: true
+        type: string
+      profile_asset:
+        description: Exact .profdata asset name in that draft
+        default: recovered-verified.profdata
+        required: true
+        type: string
+
+# Never publish a release or grant checked-out code a write token.
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Materialize reviewed source in a separate clean Git checkout
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          python -B .github/scripts/fortun_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Read exact profile from an unpublished draft (no release writes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_TAG: ${{ inputs.profile_draft_tag }}
+          DRAFT_ASSET: ${{ inputs.profile_asset }}
+        run: |
+          if ($env:DRAFT_TAG -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$' -or
+              $env:DRAFT_ASSET -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.profdata$') { throw 'Invalid draft selector.' }
+          $info = gh release view $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $info.isDraft -or $info.tagName -cne $env:DRAFT_TAG) { throw 'Cannot read this unpublished draft using the repo-scoped read-only token. Stop; verify tag and owner-approved draft access. Never publish or upload the profile as a workflow artifact.' }
+          $assets = @($info.assets | Where-Object name -CEQ $env:DRAFT_ASSET)
+          if ($assets.Count -ne 1 -or $assets[0].size -le 0 -or $assets[0].size -gt 2GB) { throw 'Expected one bounded exact profile asset.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
+          gh release download $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:DRAFT_ASSET --output $dest
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest).Hash -cne 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12') { throw 'Cannot access the exact pinned profile.' }
+
+      - name: Fetch and authenticate the official shader archive
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'fortun-official.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-time 300 --output $zip 'https://git.gtahub.st/skuza/vodka/releases/download/v0.9.1/vodka-win64.zip'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip).Hash -cne '4D03D6493C246B33A69490F38FE852B56CD525EA1FF137B9D4B28B870410E068') { throw 'Missing or incorrect official 0.9.1 archive.' }
+
+      - name: Select upstream's Node.js 24 launcher toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Prepare the pinned runtime compiler and release tools
+        run: |
+          $tc = '1.98.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $tc --profile minimal --component llvm-tools-preview
+          if ($LASTEXITCODE) { throw 'Pinned toolchain/LLVM tools unavailable.' }
+          if ((node -p "process.versions.node.split('.')[0]") -ne '24') { throw 'Upstream requires Node 24.' }
+          npm install --global pnpm@11.21.0 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0 -or (pnpm --version).Trim() -cne '11.21.0') { throw 'Pinned upstream pnpm unavailable.' }
+          rustc "+$tc" .github/scripts/fortun_rustc.rs -o "$env:RUNNER_TEMP/fortun-rustc.exe"
+          if ($LASTEXITCODE) { throw 'Cannot prepare compiler witness.' }
+
+      - name: Compile the standalone GPU test harness and run six changed-policy regressions
+        run: |
+          $tc = '1.98.1-x86_64-pc-windows-msvc'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'fortun-gpu-tests'
+          $env:CARGO_INCREMENTAL = '0'
+          $env:CARGO_PROFILE_TEST_DEBUG = '0'
+          $tests = @('wait_source_follows_record_layout', 'v33_lookahead_no_prior_and_second_optional_fallback',
+            'fast_pressure_evicts_parked_card_only', 'trace_destination_preserves_the_warm_manifest',
+            'slab_growth_and_in_flight_capacity_are_priced_once', 'unavailable_reporting_sample_preserves_counts_until_a_successful_report')
+          Push-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'fortun-source')
+          try {
+            foreach ($test in $tests) {
+              $log = Join-Path $env:RUNNER_TEMP "fortun-test-$test.log"
+              cargo "+$tc" test --locked -p larp-gpu --lib $test -- --test-threads=1 *> $log
+              $exitCode = $LASTEXITCODE
+              if ($exitCode -ne 0 -or -not (Select-String -Quiet -LiteralPath $log -Pattern '^test result: ok\. 1 passed; 0 failed;')) {
+                $codes = @(Select-String -LiteralPath $log -Pattern '\b(?:E[0-9]{4}|LNK[0-9]{4}|MSB[0-9]{4})\b|assertion .+? failed|could not compile' -AllMatches |
+                  ForEach-Object { $_.Matches.Value -replace '^assertion .* failed$', 'assertion failed' } | Sort-Object -Unique)
+                throw "GPU regression $test failed or did not run exactly once (exit=$exitCode; $($codes -join ', '))."
+              }
+              Write-Host "Passed exactly once: $test"
+            }
+          } finally { Pop-Location }
+
+      - name: Build once, verify the linked runtime, and stage only the deliverable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tc = '1.98.1-x86_64-pc-windows-msvc'
+          $src = Join-Path $env:RUNNER_TEMP 'fortun-source'
+          $proof = Join-Path $env:RUNNER_TEMP 'fortun-proof'
+          $identity = Get-Content -LiteralPath (Join-Path $proof 'source.json') -Raw | ConvertFrom-Json
+          $head = (git -C $src rev-parse HEAD).Trim()
+          $tree = (git -C $src rev-parse 'HEAD^{tree}').Trim()
+          $parent = (git -C $src rev-parse 'HEAD^').Trim()
+          if ($env:GITHUB_SHA -cne $identity.review_commit -or $head -cne $identity.built_commit -or $tree -cne $identity.built_tree -or $parent -cne 'b97d1a94dc5a3dd8f063efb51b03c734fbf9af59') { throw 'Reviewed/reconstructed provenance mismatch.' }
+          $env:RUSTUP_TOOLCHAIN = $tc
+          $env:RUSTC_WRAPPER = Join-Path $env:RUNNER_TEMP 'fortun-rustc.exe'
+          $env:FORTUN_PROFILE = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
+          $official = Join-Path $env:RUNNER_TEMP 'fortun-official.zip'
+          $sysroot = (rustc "+$tc" --print sysroot).Trim()
+          $llvm = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
+          & $llvm show --topn=2048 $env:FORTUN_PROFILE > "$env:RUNNER_TEMP/fortun-hot.txt"
+          if ($LASTEXITCODE) { throw 'Profile unreadable by the pinned LLVM.' }
+          # Do not fake GITHUB_SHA: it identifies the published review, not the
+          # synthetic commit. Above is the equivalent two-checkout provenance gate.
+          # Raw compiler logs and IR stay in RUNNER_TEMP, never public artifacts.
+          $log = Join-Path $env:RUNNER_TEMP 'fortun-build.log'
+          try {
+            & (Join-Path $src 'scripts/build-release.ps1') -SkipInstaller -Toolchain $tc -PgoProfdata $env:FORTUN_PROFILE -VerifiedV091ShaderArchive $official *> $log
+            if (-not $?) { throw 'Failed release build.' }
+          } catch {
+            # Output stable error codes/categories only, not lines containing private inputs.
+            $codes = @(Select-String -LiteralPath $log -Pattern '\b(?:E[0-9]{4}|LNK[0-9]{4}|MSB[0-9]{4})\b|count[s]? discarded|hash mismatch|stale profile|shader-key failed|shader pack mismatch|could not compile' -AllMatches |
+              ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
+            throw "Portable build failed (diagnostic categories: $($codes -join ', ')). No private inputs or unfiltered logs published."
+          }
+          python -B .github/scripts/fortun_pgo_proof.py
+          if ($LASTEXITCODE) { throw 'No acceptable hot-function PGO proof; do not install.' }
+          $zip = Join-Path $src 'dist/vodka-win64.zip'
+          $sums = Get-Content -LiteralPath (Join-Path $src 'dist/SHA256SUMS.txt') -Raw
+          $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($sums.Trim() -cne "$hash  vodka-win64.zip") { throw 'Unexpected release checksum or package set.' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'fortun-deliverable')
+          Copy-Item -LiteralPath $zip -Destination $out
+          Copy-Item -LiteralPath (Join-Path $src 'dist/SHA256SUMS.txt') -Destination $out
+          Copy-Item -LiteralPath (Join-Path $proof 'source.json'),(Join-Path $proof 'pgo.json') -Destination $out
+
+      - name: Upload the checked portable package and its small verification records
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fortun-v091-portable-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/fortun-deliverable/vodka-win64.zip
+            ${{ runner.temp }}/fortun-deliverable/SHA256SUMS.txt
+            ${{ runner.temp }}/fortun-deliverable/source.json
+            ${{ runner.temp }}/fortun-deliverable/pgo.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

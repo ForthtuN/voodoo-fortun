@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
-index ca67188b..1603080a 100644
+index ca67188b..280e7ada 100644
 --- a/crates/larp-gpu/src/cardmem.rs
 +++ b/crates/larp-gpu/src/cardmem.rs
 @@ -52,6 +52,8 @@ pub(crate) mod placeline;
@@ -117,18 +117,48 @@ index ca67188b..1603080a 100644
      Some([f.used >> 20, cap >> 20, room >> 20])
  }
  
-@@ -1069,8 +1115,8 @@ pub(crate) fn add(what: usize, n: u64) {
+@@ -1063,14 +1109,19 @@ pub(crate) fn add(what: usize, n: u64) {
+     COUNT[what].fetch_add(n, Relaxed);
+ }
+ 
++// Preserve the whole interval if the nonblocking sample was unavailable.
++fn report_counts(sample: Option<Figures>, counts: &[AtomicU64; COUNTS]) -> Option<(Figures, [u64; COUNTS])> {
++    let sample = sample?;
++    Some((sample, std::array::from_fn(|i| counts[i].swap(0, Relaxed))))
++}
++
+ /// The budget's part of the account's line (`crate::hostmem` `line`), with
+ /// `kept` bytes of kept textures and the account `a`; the counts are since
+-/// the last call.
++/// the last report with a sample.
  pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
-     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
      let mb = |b: u64| b >> 20;
 -    let Some(f) = figures() else {
 -        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
-+    let Some(f) = last_figures() else {
++    let Some((f, c)) = report_counts(last_figures(), &COUNT) else {
 +        return "; the card's budget: no cached sample available".to_owned();
      };
      let mut by = [0u64; CLASSES.len()];
      for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
-@@ -1198,6 +1244,9 @@ mod tests {
+@@ -1192,12 +1243,26 @@ mod tests {
+         assert!(may_grow_after(Look::default(), heaps, u64::MAX, u64::MAX));
+     }
+ 
++    #[test]
++    fn unavailable_reporting_sample_preserves_counts_until_a_successful_report() {
++        let counts = std::array::from_fn(|_| AtomicU64::new(0));
++        counts[PLACED].store(3, Relaxed);
++        assert!(report_counts(None, &counts).is_none());
++        counts[PLACED].fetch_add(2, Relaxed);
++        let sample = Some(Figures { budget: GIB, system: GIB, used: 0 });
++        assert_eq!(report_counts(sample, &counts).unwrap().1[PLACED], 5);
++        assert_eq!(report_counts(sample, &counts).unwrap().1[PLACED], 0);
++    }
++
+     #[test]
+     fn slab_growth_and_in_flight_capacity_are_priced_once() {
+         let slab = 16 << 20;
          let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
          f.used = f.target() - slab - 3;
          let l = Look { figures: Some(f), slabs: GIB, heaps: GIB, placed: 1, ..Look::default() };
