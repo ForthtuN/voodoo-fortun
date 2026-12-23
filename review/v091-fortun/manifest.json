@@ -1,0 +1,305 @@
+{
+  "upstream": "https://git.gtahub.st/skuza/vodka",
+  "base_commit": "b97d1a94dc5a3dd8f063efb51b03c734fbf9af59",
+  "local_candidate_commit": "7db4f5b083338c9688a79dbf7c49037a3d69d649",
+  "excluded": [
+    "FORTUN-V091-LOCAL.md (private local notes, not runtime code)"
+  ],
+  "review_copy_redaction": "Neutralized the owner name in one CI-only error message.",
+  "changes": [
+    {
+      "path": ".gitignore",
+      "status": "M",
+      "candidate_blob": "7fcec1e46f944df543fdc6dd4754cef2b0005ab2",
+      "review_blob": "615c78c95699390a22cd3a749a046b2433d0d447"
+    },
+    {
+      "path": "README.custom.md",
+      "status": "A",
+      "candidate_blob": "714ceb4f76233ba97425b87c309acbf47584aff7",
+      "review_blob": "714ceb4f76233ba97425b87c309acbf47584aff7"
+    },
+    {
+      "path": "apps/larp/src/main.rs",
+      "status": "M",
+      "candidate_blob": "a881f2f98299509107e92d0145f424291a695184",
+      "review_blob": "b42d8c5a4e3be4ec72308b30696580f6cd4d2fa3"
+    },
+    {
+      "path": "crates/larp-core/src/lib.rs",
+      "status": "M",
+      "candidate_blob": "2a012a79841a14d2948e3cd7c5d1cc76a853944c",
+      "review_blob": "063c96ad8f09e534ff981cea248d1eed6a0b2171"
+    },
+    {
+      "path": "crates/larp-gpu/Cargo.toml",
+      "status": "M",
+      "candidate_blob": "710f63d76ff998f8dfb5f945dcc4a483cdf64e0f",
+      "review_blob": "13605abf64d521ff31b1d1756fe78c89a2db6f5d"
+    },
+    {
+      "path": "crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp",
+      "status": "M",
+      "candidate_blob": "1d0e467fb022a9aaf040cf163f67480ae36f960b",
+      "review_blob": "25d5c7b5fbe65afe59b058283dd25b556a9486a2"
+    },
+    {
+      "path": "crates/larp-gpu/d3d12ma/D3D12MemAlloc.h",
+      "status": "M",
+      "candidate_blob": "bc5426b867a84866116844efcb57aaa4e6935f81",
+      "review_blob": "593675469b7038ab2acda3fb5b0c606cc78334c7"
+    },
+    {
+      "path": "crates/larp-gpu/d3d12ma/placement_diag.h",
+      "status": "A",
+      "candidate_blob": "bf2f6d282d6e08c7060cdbbe9ac77a58695bc17b",
+      "review_blob": "bf2f6d282d6e08c7060cdbbe9ac77a58695bc17b"
+    },
+    {
+      "path": "crates/larp-gpu/d3d12ma/shim.cpp",
+      "status": "M",
+      "candidate_blob": "50d87c37a7893fdf86d803de548bce673a46ed07",
+      "review_blob": "5d67e6981a8361f430cee72a98fea3b9bb983327"
+    },
+    {
+      "path": "crates/larp-gpu/src/cardmem.rs",
+      "status": "M",
+      "candidate_blob": "d8f25ca60e62b3ed5689f2680b63b581fcd7994f",
+      "review_blob": "5dc6b649108a0dc8dfb427ee3a643b01be9a290a"
+    },
+    {
+      "path": "crates/larp-gpu/src/cardmem/heap_budget.rs",
+      "status": "A",
+      "candidate_blob": "cdff3b4d5ea00dded5b11453d83be754f65e20d9",
+      "review_blob": "cdff3b4d5ea00dded5b11453d83be754f65e20d9"
+    },
+    {
+      "path": "crates/larp-gpu/src/dlss/nr/runtime.rs",
+      "status": "M",
+      "candidate_blob": "d0588de85d2738afe47f0a704b42e6813df1dc42",
+      "review_blob": "b0275b6d7338eb05c46332a3ae41aa715cc3ca65"
+    },
+    {
+      "path": "crates/larp-gpu/src/dlssfg.rs",
+      "status": "M",
+      "candidate_blob": "98126cd424912448fed7db89f69ed07aac23af80",
+      "review_blob": "efef07f1696c60161693d615e486f5e7347b9c83"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_backing_v341.rs",
+      "status": "A",
+      "candidate_blob": "7c4d64fc3d4182624b9b09d706d5b707b10c25ce",
+      "review_blob": "7c4d64fc3d4182624b9b09d706d5b707b10c25ce"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_growth_lookahead_lab.rs",
+      "status": "A",
+      "candidate_blob": "7b6339c28099774e33f78a4060d47abe78dba554",
+      "review_blob": "7b6339c28099774e33f78a4060d47abe78dba554"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_growth_v33.rs",
+      "status": "A",
+      "candidate_blob": "65b1d301237d5c834991b9ae2fba0ea83011fedc",
+      "review_blob": "65b1d301237d5c834991b9ae2fba0ea83011fedc"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_pool_lock.rs",
+      "status": "A",
+      "candidate_blob": "cf877a61d8e55cd668d51f8a0954b081a66c0a93",
+      "review_blob": "cf877a61d8e55cd668d51f8a0954b081a66c0a93"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_reserve_v30.rs",
+      "status": "A",
+      "candidate_blob": "b7cf44a3461a3c6cd6fbe758900f9f0b71c84400",
+      "review_blob": "b7cf44a3461a3c6cd6fbe758900f9f0b71c84400"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_search_diag.rs",
+      "status": "A",
+      "candidate_blob": "3a60a5922fa01639114c59467cbf43078086cd4f",
+      "review_blob": "3a60a5922fa01639114c59467cbf43078086cd4f"
+    },
+    {
+      "path": "crates/larp-gpu/src/heap_trace.rs",
+      "status": "A",
+      "candidate_blob": "12e2115ecaeaff4fcb279dd72a57e0af222aff20",
+      "review_blob": "12e2115ecaeaff4fcb279dd72a57e0af222aff20"
+    },
+    {
+      "path": "crates/larp-gpu/src/heapfeed.rs",
+      "status": "M",
+      "candidate_blob": "8b83387a7d94a95db465faf5cbf3bb78c3b70035",
+      "review_blob": "088452d37e94beb74f613975d8255d0fbdf3d412"
+    },
+    {
+      "path": "crates/larp-gpu/src/heaps.rs",
+      "status": "M",
+      "candidate_blob": "e55bccd123b1883f3c78bb5eb1600d8c5f2884ea",
+      "review_blob": "7b18129f8ecb54b6effd9a24e4cede696a437a99"
+    },
+    {
+      "path": "crates/larp-gpu/src/host.rs",
+      "status": "M",
+      "candidate_blob": "80e5b26624195c6bdf560cae5d2dc0dd34bd7988",
+      "review_blob": "be16725d0355e4d89e56de5e9f4681653f1c4a88"
+    },
+    {
+      "path": "crates/larp-gpu/src/host/scratch_budget.rs",
+      "status": "A",
+      "candidate_blob": "33a4c339357406d30c758592b466432a67c9632c",
+      "review_blob": "33a4c339357406d30c758592b466432a67c9632c"
+    },
+    {
+      "path": "crates/larp-gpu/src/lib.rs",
+      "status": "M",
+      "candidate_blob": "e7e7c781929b8c3bbb1ee0626df087d480f1abc3",
+      "review_blob": "823c8bafdcbe03b9a7244eff973448342821080d"
+    },
+    {
+      "path": "crates/larp-gpu/src/list.rs",
+      "status": "M",
+      "candidate_blob": "dc7fe3279e382446b4b57626f52ee001c1d039ad",
+      "review_blob": "e63b84fd1fadc5576fec1b0f358babbcc9ad367f"
+    },
+    {
+      "path": "crates/larp-gpu/src/list/record_priority.rs",
+      "status": "A",
+      "candidate_blob": "51a8df45a16d4f373037f6573e968f6af5c141c4",
+      "review_blob": "51a8df45a16d4f373037f6573e968f6af5c141c4"
+    },
+    {
+      "path": "crates/larp-gpu/src/list/thin.rs",
+      "status": "M",
+      "candidate_blob": "46ef56ca467486bcf24ab888c31ef5a2ef5cb1b6",
+      "review_blob": "6b4dc942b3f15ae50102b3c62bdc18156b974beb"
+    },
+    {
+      "path": "crates/larp-gpu/src/perf_flags.rs",
+      "status": "M",
+      "candidate_blob": "173a0f39e7648f7f46366932c1afedbc7dc671ed",
+      "review_blob": "b00a7cab217d2882ff30fcc4076d8bed3c32dfe1"
+    },
+    {
+      "path": "crates/larp-gpu/src/perf_flags/heap_v341.rs",
+      "status": "A",
+      "candidate_blob": "36d5b358113d2938dc7ef3c6d47be6e1b8e1b9bb",
+      "review_blob": "36d5b358113d2938dc7ef3c6d47be6e1b8e1b9bb"
+    },
+    {
+      "path": "crates/larp-gpu/src/pipeline/blobs.rs",
+      "status": "M",
+      "candidate_blob": "3685863986b948b97c8915a4fd95539db468dba7",
+      "review_blob": "0e0fd532deb47ce87ba2c8a19ca10203f8f35494"
+    },
+    {
+      "path": "crates/larp-gpu/src/pipeline/host.rs",
+      "status": "M",
+      "candidate_blob": "9c97a2d33935e3cdbfebbd03eb8f8f9068e4faf1",
+      "review_blob": "907cd546e0f25dfb0793b39f8bbf534bd436b53e"
+    },
+    {
+      "path": "crates/larp-gpu/src/pipeline/make.rs",
+      "status": "M",
+      "candidate_blob": "26a68940cb9289ea85aa7d5eed573fe89fb3b498",
+      "review_blob": "92113803a8616d01645e39f5d6d2cdf095d23ad8"
+    },
+    {
+      "path": "crates/larp-gpu/src/pipeline/manifest.rs",
+      "status": "M",
+      "candidate_blob": "9dd22291c9b34741ed46de07a365092f27fbb4cb",
+      "review_blob": "ef076e42a2771979eaf1e7d3bb1caacd8dc47e82"
+    },
+    {
+      "path": "crates/larp-gpu/src/placedrt.rs",
+      "status": "A",
+      "candidate_blob": "c29d54a562dc39ac62c987810e0df9b66604c717",
+      "review_blob": "c29d54a562dc39ac62c987810e0df9b66604c717"
+    },
+    {
+      "path": "crates/larp-gpu/src/poolheap.rs",
+      "status": "M",
+      "candidate_blob": "0824970cfa467c168891c97e9eb6d11c9def6288",
+      "review_blob": "695df0d05fcbae17886906c2d76afe68bb9934ef"
+    },
+    {
+      "path": "crates/larp-gpu/src/resource.rs",
+      "status": "M",
+      "candidate_blob": "d47de6ca95022781ab1343f47ec0ad3f32ea6541",
+      "review_blob": "f897d42f015fe22726f15c7355b41dc15d049163"
+    },
+    {
+      "path": "crates/larp-gpu/src/staging.rs",
+      "status": "M",
+      "candidate_blob": "775a5018177c4dbc4c710a3b485dcc18d4570b9f",
+      "review_blob": "c2b23631205a20cf71f310c044e3e48fb00cfba0"
+    },
+    {
+      "path": "crates/larp-gpu/src/streamline.rs",
+      "status": "M",
+      "candidate_blob": "d8c357eb3068c4a920bd84586e5e32d76df89dd5",
+      "review_blob": "5f8b2a23b908fc755fae36b39d914217d9a41185"
+    },
+    {
+      "path": "crates/larp-gpu/src/tex_arena_diag.rs",
+      "status": "A",
+      "candidate_blob": "e9b77acf0de7e4fbb761edc54e19937d461ced8c",
+      "review_blob": "e9b77acf0de7e4fbb761edc54e19937d461ced8c"
+    },
+    {
+      "path": "crates/larp-gpu/src/texevents.rs",
+      "status": "M",
+      "candidate_blob": "cd7106013f9de5f4e995adc00f6b70dce6021020",
+      "review_blob": "bda5cac9c94ef799a60e22d3a3a34a384dea1bdd"
+    },
+    {
+      "path": "crates/larp-gpu/src/texheap.rs",
+      "status": "M",
+      "candidate_blob": "bc8718b5de2e583ce8958b5829ff86f6b5066617",
+      "review_blob": "9145acb2635a64c06f7140f7967b10997cc1f532"
+    },
+    {
+      "path": "crates/larp-hle/src/modules/kernel.rs",
+      "status": "M",
+      "candidate_blob": "b2ecbb7e89d5458529e2d7b1a1b2037d84ddee61",
+      "review_blob": "eaa632f7fc2cdbc015b986773e8f71f74d3fe714"
+    },
+    {
+      "path": "crates/larp-hle/src/modules/lifecycle.rs",
+      "status": "M",
+      "candidate_blob": "1327d6a7f54b0da64c7382ece6922bd899df523d",
+      "review_blob": "67afad3e9d8f3c242039dcdc2e110d71c6c910c0"
+    },
+    {
+      "path": "scripts/build-fortun-v091-ci.ps1",
+      "status": "A",
+      "candidate_blob": "151c10e671924a0e96481f8210a1faf6ec7837fc",
+      "review_blob": "8ad3a02f5dd534469b3fe0e234f2c756bea07c4e"
+    },
+    {
+      "path": "scripts/build-release.ps1",
+      "status": "M",
+      "candidate_blob": "eb42975e6b730fb384ca6ff0444d24ceea475a66",
+      "review_blob": "6352b1b3df477bbc13a94db28b8eadf5bd008983"
+    },
+    {
+      "path": "scripts/collect-pgo.ps1",
+      "status": "A",
+      "candidate_blob": "27daccb1d58fce350df9012e331e14db2dd921da",
+      "review_blob": "27daccb1d58fce350df9012e331e14db2dd921da"
+    },
+    {
+      "path": "scripts/heap-v341.psd1",
+      "status": "A",
+      "candidate_blob": "fb15537d48850da99589c2e63433eb6908107b22",
+      "review_blob": "fb15537d48850da99589c2e63433eb6908107b22"
+    },
+    {
+      "path": "scripts/prepare-pgo.ps1",
+      "status": "A",
+      "candidate_blob": "10649c6ef7b98b19248d483204623597244b1287",
+      "review_blob": "10649c6ef7b98b19248d483204623597244b1287"
+    }
+  ]
+}

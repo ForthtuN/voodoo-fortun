@@ -1,0 +1,99 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index ca67188b..d8f25ca6 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -52,6 +52,8 @@ pub(crate) mod placeline;
+ mod observed;
+ pub use observed::observe_settings;
+ pub(crate) use observed::{observe_adapter, observed_vendor, vram_settings};
++mod heap_budget;
++pub(crate) use heap_budget::{perf_5496_enabled, PlacedGuard, reserve_under_target, reserve_under_target_known, over_target};
+ 
+ /// What may be done with a pool's memory when the use nears the target
+ /// (module comment), in the order it is done.
+@@ -100,6 +102,11 @@ pub(crate) fn class(pool: Pool) -> Class {
+ /// The budget the launch asked for, in bytes; 0: the system's.
+ static ASKED: AtomicU64 = AtomicU64::new(0);
+ 
++/// Configured card budget without querying the driver or taking LOOK.
++pub(crate) fn configured_budget() -> u64 {
++    ASKED.load(Relaxed)
++}
++
+ /// The launch names a budget of the card's memory (`larp run
+ /// --card-budget`), in bytes: it takes the place of the system's where it
+ /// is lower. Call before the title runs.
+@@ -237,6 +244,11 @@ fn refresh_look(l: &mut Look) {
+     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+         return;
+     }
++    // Reconcile committed bytes before the query; keep in-flight scratch
++    // reservations. Preserve Vodka's own target and pressure policy.
++    if perf_5496_enabled() {
++        heap_budget::refresh();
++    }
+     // Only published slabs may be absorbed by this sample. Reservations
+     // still in CreateHeap remain charged across a frame boundary.
+     l.slabs = crate::ownedslab::stats().1;
+@@ -287,6 +299,11 @@ pub(crate) fn figures() -> Option<Figures> {
+     look().figures
+ }
+ 
++/// Reporting must not trigger a new DXGI sample.
++pub(crate) fn last_figures() -> Option<Figures> {
++    LOOK.try_lock().ok()?.figures
++}
++
+ /// The texture detail the player asked for (`larp_game` `settings.rs`
+ /// `Target::TextureDetail`): how many levels below the title's choice every
+ /// streamed texture is asked for, 0 to 2. The title's own band choice is
+@@ -792,7 +809,17 @@ pub fn texture_drop_status() -> String {
+ /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
+ /// Published and in-flight slab capacity are counted once in reserved().
+ pub(crate) fn may_grow(bytes: u64) -> bool {
+-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
++    let snapshot = {
++        let mut current = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        refresh_look(&mut current);
++        let mut snapshot = *current;
++        if perf_5496_enabled() {
++            // Pair the ledger with the same DXGI sample under LOOK.
++            snapshot.placed = heap_budget::total();
++        }
++        snapshot
++    };
++    may_grow_after(snapshot, crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+ }
+ 
+ fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+@@ -817,6 +844,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
+     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     refresh_look(&mut look);
+     let Some(f) = look.figures else { return true };
++    if perf_5496_enabled() {
++        return heap_budget::admit_copy(f, bytes, Look::copy_cap(f).saturating_sub(look.slab_growth()));
++    }
+     if bytes > look.room(f) {
+         return false;
+     }
+@@ -866,6 +896,9 @@ impl Look {
+     }
+ 
+     fn room(&self, f: Figures) -> u64 {
++        if perf_5496_enabled() {
++            return Self::copy_cap(f).saturating_sub(f.used).saturating_sub(heap_budget::total()).saturating_sub(self.slab_growth());
++        }
+         self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
+     }
+ 
+@@ -890,6 +923,10 @@ impl Look {
+             copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
+         }
+     }
++
++    fn slab_growth(&self) -> u64 {
++        crate::ownedslab::reserved().saturating_sub(self.slabs)
++    }
+ }
+ 
+ /// Report the mover's own sample and charges, which can differ from a
