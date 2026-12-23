@@ -1,0 +1,52 @@
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 752c2402745a882de95fff0bdead60ba4d32e0e8..8d63633d47c7ef913729172d41a082463122e98b 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -2706,6 +2706,8 @@ fn host_texture(
+         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+     };
+     let pooled = std::cell::Cell::new(false);
++    // A render target placed in a heap of its own holds that heap.
++    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
+     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+     // A read-only texture (no target, depth or unordered flag) is created
+     // not resident and handed to the paging queue, the host queues waiting
+@@ -2784,6 +2786,14 @@ fn host_texture(
+                 }
+             }
+         }
++        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
++            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
++            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
++            if let Some(p) = crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts) {
++                own_heap.set(Some(p.heap));
++                return Ok(Some(p.texture));
++            }
++        }
+         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+         // SAFETY: a description of the host's layout, a clear value of the
+         // same (format, then color or depth and stencil), the formats as
+@@ -2837,13 +2847,16 @@ fn host_texture(
+     match made {
+         Ok(Some(t)) => {
+             // (One placed in the alias pool's heap is counted with the heap.)
+-            // Only CreateCommittedResource3 gives this resource its own
+-            // pageable allocation. Placed and tiled resources share a heap.
+-            let committed = !pooled.get();
+-            if committed {
+-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+-                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+-                    crate::residency::committed_target(&host.device, &t);
++            let placed = own_heap.take();
++            let committed = !pooled.get() && placed.is_none();
++            if !pooled.get() {
++                if let Some(h) = placed {
++                    crate::residency::heap_priority(&host.device, &h, true);
++                } else {
++                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
++                    if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
++                        crate::residency::committed_target(&host.device, &t);
++                    }
+                 }
+             }
+             name(&t, !casts.is_empty());

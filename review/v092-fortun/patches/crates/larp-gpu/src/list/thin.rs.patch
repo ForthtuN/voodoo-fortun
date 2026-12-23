@@ -1,0 +1,23 @@
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 920ab72992bb594ec8968bb3e8aa26def14aec06..7eae159162fff7b2431c555d8252cecd73ac1785 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -4752,6 +4752,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
+     if allocator.is_null() {
+         return E_INVALIDARG;
+     }
++    super::record_priority::recording_priority();
+     // SAFETY: the title passes one of our lists.
+     let kind = unsafe { (*this.cast::<List>()).kind };
+     locked_front(this).begin(kind, pipeline);
+@@ -5438,9 +5439,7 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
+                 // Behind another recording in its list ([`carriers`]).
+                 super::reset_segment(list, w[0] as This);
+             } else {
+-                // (Only whether there is an allocator is looked at.)
+-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+-                super::reset(list, allocator, w[0] as This);
++                super::reset_recording(list, w[0] as This);
+             }
+         }
+         CLOSE => {

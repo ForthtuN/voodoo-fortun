@@ -1,0 +1,12 @@
+diff --git a/.gitignore b/.gitignore
+index 5a0d20da35544301eba0bd215293acc9ab74227d..7fcec1e46f944df543fdc6dd4754cef2b0005ab2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -52,3 +52,7 @@ node_modules/
+ /warm-manifest-v2-*.bin
+ /blobs/
+ /blobs-*/
++
++# LLVM training profiles must never be committed.
++*.profraw
++*.profdata
