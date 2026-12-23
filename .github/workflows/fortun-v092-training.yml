@@ -1,0 +1,118 @@
+name: FortuN 0.9.2 instrumented training runtime
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  regressions:
+    # Fetch only public, digest-pinned inputs; no personal token or environment secret.
+    permissions:
+      contents: read
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Materialize reviewed source in a separate clean Git checkout
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          python -B .github/scripts/fortun_v092_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Install pinned Rust for the relevant GPU checks
+        run: rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Compile the standalone GPU test harness and run the changed-policy regressions
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'fortun-gpu-tests'
+          $env:CARGO_INCREMENTAL = '0'
+          $env:CARGO_PROFILE_TEST_DEBUG = '0'
+          $tests = @('wait_source_follows_record_layout', 'v33_lookahead_no_prior_and_second_optional_fallback',
+            'fast_pressure_evicts_parked_card_only', 'trace_destination_preserves_the_warm_manifest',
+            'slab_growth_and_in_flight_capacity_are_priced_once', 'unavailable_reporting_sample_preserves_counts_until_a_successful_report',
+            'report_keeps_both_halves_of_a_split_scratch_event', 'growth_recheck_resumes_at_failed_cursor_with_current_ranges_and_bytes',
+            'the_cards_own_ranges_are_looked_at_again_for_every_try')
+          Push-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'fortun-source')
+          try {
+            foreach ($test in $tests) {
+              $log = Join-Path $env:RUNNER_TEMP "fortun-test-$test.log"
+              cargo "+$tc" test --locked --message-format=json -p larp-gpu --lib $test -- --test-threads=1 *> $log
+              $exitCode = $LASTEXITCODE
+              if ($exitCode -ne 0 -or -not (Select-String -Quiet -LiteralPath $log -Pattern '^test result: ok\. 1 passed; 0 failed;')) {
+                # Never echo rendered diagnostics, source excerpts, absolute paths or untrusted message text.
+                $seen = [Collections.Generic.HashSet[string]]::new()
+                $primitive = '(?:bool|usize|isize|[ui](?:8|16|32|64|128)|f(?:32|64)|char|str)'
+                $safeType = '^(?:' + $primitive + '|\((?:' + $primitive + '(?:, ' + $primitive + ')*)?\))$'
+                foreach ($line in [IO.File]::ReadLines($log)) {
+                  if (!$line.StartsWith('{')) { continue }
+                  try { $item = ConvertFrom-Json -AsHashtable -InputObject $line -ErrorAction Stop } catch { continue }
+                  if ($item.reason -cne 'compiler-message' -or $item.message.level -cne 'error') { continue }
+                  $d = $item.message; $code = [string]$d.code.code
+                  if ($code -cnotmatch '^E[0-9]{4}$') { continue }
+                  $detail = $code
+                  foreach ($span in $d.spans) {
+                    if (!$span.is_primary) { continue }
+                    $path = ([string]$span.file_name).Replace('\','/')
+                    if ($path -cmatch '^(?:crates|apps|launcher|third-party)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs$' -and [int]$span.line_start -gt 0) {
+                      $detail += " ${path}:$($span.line_start)"
+                    }
+                    break
+                  }
+                  foreach ($label in (@($d.spans.label) + @($d.children.message))) {
+                    if ([string]$label -cmatch 'expected `([^`]+)`, found `([^`]+)`') {
+                      $want = $Matches[1]; $got = $Matches[2]
+                      if ($want -cmatch $safeType -and $got -cmatch $safeType) { $detail += " expected $want; found $got"; break }
+                    }
+                  }
+                  if ($seen.Add($detail)) { Write-Host $detail }
+                  if ($seen.Count -ge 10) { break }
+                }
+                throw "GPU regression $test failed or did not run exactly once (exit=$exitCode)."
+              }
+              Write-Host "Passed exactly once: $test"
+            }
+          } finally { Pop-Location }
+
+  training:
+    needs: regressions
+    permissions:
+      contents: read
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Reconstruct the manifest-pinned candidate
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          if ((git rev-parse 'HEAD:review/v092-fortun/manifest.json') -cne 'efea122ada8e1aa4e8130e5e0d2c351b848715c9') { throw 'Wrong training candidate manifest.' }
+          python -B .github/scripts/fortun_v092_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Build and verify the separate instrumented executable
+        run: ./.github/scripts/fortun_v092_training.ps1
+
+      - name: Deliver only the training executable and provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fortun-v092-training-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fortun-training-delivery/vodka-training.exe
+            ${{ runner.temp }}/fortun-training-delivery/PGO-TRAINING.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

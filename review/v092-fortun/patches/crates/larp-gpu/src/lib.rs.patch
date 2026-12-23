@@ -1,0 +1,12 @@
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 66b19d6c14b3517fe093016a2bedffbe4c5a92a7..fb5bc70ee8fc7000d98d2d77e7cb387d9f582742 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -35,6 +35,7 @@ mod sparse;
+ pub mod cardmem;
+ mod hostmem;
+ mod poolheap;
++mod placedrt;
+ mod ownedslab;
+ mod directslab;
+ pub mod heapfeed;

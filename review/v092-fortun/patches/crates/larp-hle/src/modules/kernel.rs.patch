@@ -1,0 +1,20 @@
+diff --git a/crates/larp-hle/src/modules/kernel.rs b/crates/larp-hle/src/modules/kernel.rs
+index 76a742d4c15a61be6b21ba0f2af659b965a1611c..b2ecbb7e89d5458529e2d7b1a1b2037d84ddee61 100644
+--- a/crates/larp-hle/src/modules/kernel.rs
++++ b/crates/larp-hle/src/modules/kernel.rs
+@@ -249,6 +249,7 @@ pub extern "C" fn exit(code: i32) -> ! {
+     super::gameinput::shutdown();
+     larp_gpu::pipeline::save_pipeline_cache();
+     larp_gpu::dlss::nr::clean_exit(code as u32);
++    if code == 0 { larp_core::flush_pgo_profile(); }
+     host::exit(code)
+ }
+ 
+@@ -354,6 +355,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32
+         super::lifecycle::drain_saves();
+         super::gameinput::shutdown();
+         larp_gpu::dlss::nr::clean_exit(code);
++        if code == 0 { larp_core::flush_pgo_profile(); }
+         larp_core::logging::shutdown();
+     }
+     host::terminate_process(process, code)

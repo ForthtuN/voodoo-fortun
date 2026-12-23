@@ -1,0 +1,67 @@
+diff --git a/scripts/build-release.ps1 b/scripts/build-release.ps1
+index f5bcf4255fffebf2cf20c9accbaa9cdba78b3051..b54c9d1f5765d24c3b02ac6fb42d26cf4e602404 100644
+--- a/scripts/build-release.ps1
++++ b/scripts/build-release.ps1
+@@ -55,6 +55,7 @@ param(
+     [switch]$AllowDirty,
+     [string]$PgoProfdata,
+     [switch]$AllowSlowToolchain,
++    [string]$VerifiedV092ShaderArchive,
+     [string]$Toolchain,
+     [switch]$SkipManifestCheck,
+     [switch]$Help
+@@ -324,6 +325,21 @@ if (-not $AllowDirty) {
+ # Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
+ # CHANGELOG.md may already carry the base X.Y.Z section header).
+ $version = Get-PackageVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml') 'larp-launcher'
++# The unchanged v0.9.2 shaders can be packaged byte-for-byte from the official
++# Windows archive when the runner's installed DXC emits different binaries.
++# Keep the normal build and source-set checks above, plus the same pin below.
++if ($VerifiedV092ShaderArchive) {
++    $referenceCommit = '330ec3044bb28214297d22537148ecd81efd78fd'
++    $referenceZipSha = '8661734D7297ECF32F295C882F81F193D0ED5B208AA2A840608133D46A92FB3C'
++    if ($version -cne '0.9.2' -or
++        (Get-FileHash -LiteralPath $VerifiedV092ShaderArchive -Algorithm SHA256).Hash -cne $referenceZipSha) {
++        throw 'Expected the original checksum-verified VODKA 0.9.2 portable archive.'
++    }
++    git -C $repo diff --quiet $referenceCommit HEAD -- shaders apps/larp/build.rs apps/larp/build_support crates/larp-shader crates/larp-gpu/src/retired_shaders.rs
++    if ($LASTEXITCODE -ne 0) { throw 'Replacement shader inputs do not match official v0.9.2.' }
++
++}
++
+ $baseVersion = ($version -split '-', 2)[0]
+ $changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
+ $versions = [ordered]@{
+@@ -548,7 +564,31 @@ foreach ($source in $sources) {
+     }
+ }
+ 
+-# Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the compiled
++if ($VerifiedV092ShaderArchive) {
++    $referenceOutput = Join-Path (Join-Path $repo 'target') ('official-v092-shaders-' + [guid]::NewGuid().ToString('N'))
++    [void][IO.Directory]::CreateDirectory($referenceOutput)
++    Add-Type -AssemblyName System.IO.Compression.FileSystem
++    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifiedV092ShaderArchive).Path)
++    try {
++        $entries = @($archive.Entries | Where-Object { $_.Name -and $_.FullName.StartsWith('shader-replace/', [StringComparison]::Ordinal) })
++        if ($entries.Count -ne $shaderFiles.Count) { throw 'Official and compiled shader file counts differ.' }
++        foreach ($name in @($shaderFiles.Keys)) {
++            $entry = @($entries | Where-Object { $_.FullName -ceq "shader-replace/$name" })
++            if ($entry.Count -ne 1 -or $entry[0].Length -le 0) { throw "Missing or duplicate official shader: $name" }
++            $output = Join-Path $referenceOutput $name
++            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
++            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $output, $false)
++            if ($name -notlike '*.dxil' -and
++                (Get-FileHash -LiteralPath $output).Hash -cne (Get-FileHash -LiteralPath $shaderFiles[$name].FullName).Hash) {
++                throw "Official shader metadata differs from the verified source metadata: $name"
++            }
++            $shaderFiles[$name] = Get-Item -LiteralPath $output
++        }
++    } finally { $archive.Dispose() }
++    Write-Host "Using $($shaderFiles.Count) unchanged, checksum-verified official v0.9.2 shader files."
++}
++
++# Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the packaged
+ # shader pack (name, NUL, raw file SHA-256 in ordinal byte order) so a release can
+ # never ship with a stale fingerprint that flags healthy installs as "Fix needed".
+ $pcsetupPath = Join-Path $launcherDir 'src-tauri\src\pcsetup.rs'

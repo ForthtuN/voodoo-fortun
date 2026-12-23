@@ -1,0 +1,13 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 8f13241965c5c19c6e00c8f88fc0ec84dddedecf..fece3db9736d2086c67ad90c5c07f4dbe40fddfa 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -346,6 +346,8 @@ fn main() -> Result<()> {
+     larp_tracy::thread_name("larp-main");
+     larp_tracy::wait_for_profiler();
+     let cli = cli.unwrap_or_else(|error| {
++        #[cfg(vodka_pgo_training)]
++        if error.exit_code() == 0 { larp_core::flush_pgo_profile(); }
+         larp_core::logging::flush();
+         error.exit()
+     });
