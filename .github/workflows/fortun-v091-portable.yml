@@ -1,24 +1,15 @@
 name: FortuN 0.9.1 portable (reviewed, pinned PGO)
 on:
   workflow_dispatch:
-    inputs:
-      profile_draft_tag:
-        description: Unpublished draft release tag in this repository
-        default: ci-pgo-e08b2945
-        required: true
-        type: string
-      profile_asset:
-        description: Exact .profdata asset name in that draft
-        default: recovered-verified.profdata
-        required: true
-        type: string
 
-# Never publish a release or grant checked-out code a write token.
-permissions:
-  contents: read
+# Deny by default. Only the main-only build gets ordinary repository read access.
+permissions: {}
 
 jobs:
   portable:
+    # Even if the draft is inaccessible, never elevate the job or introduce a personal token.
+    permissions:
+      contents: read
     if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
     runs-on: windows-2022
     environment: fortun-pgo
@@ -27,25 +18,96 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Read exact profile from an unpublished draft (no release writes)
+      - name: Fetch approved draft asset by ID (read-only, no personal credential)
         env:
-          # Optional protected-environment credential: push-authorized actor,
-          # this repository only, Contents:read. Never grant the job write.
-          GH_TOKEN: ${{ secrets.FORTUN_DRAFT_READ_TOKEN || github.token }}
-          DRAFT_TAG: ${{ inputs.profile_draft_tag }}
-          DRAFT_ASSET: ${{ inputs.profile_asset }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # First step: only GitHub's installed CLI, before checkout or any repository code.
+          $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
-          if ($env:DRAFT_TAG -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$' -or
-              $env:DRAFT_ASSET -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.profdata$') { throw 'Invalid draft selector.' }
-          $info = gh release view $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or -not $info.isDraft -or $info.tagName -cne $env:DRAFT_TAG) { throw 'Draft not visible. Verify the tag and protected environment credential FORTUN_DRAFT_READ_TOKEN, limited to a push-authorized actor, this repository, and Contents:read. No public fallback.' }
-          $assets = @($info.assets | Where-Object name -CEQ $env:DRAFT_ASSET)
-          if ($assets.Count -ne 1 -or $assets[0].size -le 0 -or $assets[0].size -gt 2GB) { throw 'Expected one bounded exact profile asset.' }
+          $repo = 'ForthtuN/voodoo-fortun'
+          $releaseId = 494081290
+          $assetId = 926105479
+          $expected = 'e08b2945b1f9a3e6724a1ff9ca2c9b651078a5210a250c0b5e25bed8d70aae12'
+          $length = 8894304
+          $handler = [Net.Http.HttpClientHandler]::new()
+          $handler.AllowAutoRedirect = $false
+          $handler.UseCookies = $false
+          $handler.UseDefaultCredentials = $false
+          $client = [Net.Http.HttpClient]::new($handler)
+          $client.DefaultRequestHeaders.UserAgent.ParseAdd('FortuN-CI/0.9.1')
+          $client.Timeout = [TimeSpan]::FromMinutes(3)
+          function Get-Response([Uri]$url, [bool]$authenticate, [string]$accept) {
+            $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $url)
+            try {
+              $req.Headers.Accept.ParseAdd($accept)
+              if ($authenticate) {
+                if ($url.Scheme -cne 'https' -or $url.Host -cne 'api.github.com' -or $url.Port -ne 443) { throw 'Not the GitHub API.' }
+                $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GH_TOKEN)
+                $req.Headers.Add('X-GitHub-Api-Version', '2022-11-28')
+              }
+              return $client.SendAsync($req, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            } finally { $req.Dispose() }
+          }
+          $root = "https://api.github.com/repos/$repo/releases"
+          $assetUri = "$root/assets/$assetId"
           $dest = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
-          gh release download $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:DRAFT_ASSET --output $dest
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest).Hash -cne 'E08B2945B1F9A3E6724A1FF9CA2C9B651078A5210A250C0B5E25BED8D70AAE12') { throw 'Cannot access the exact pinned profile.' }
+          $resp = $null
+          $created = $false
+          $stage = 'checking draft status'; $code = 0
+          try {
+            $resp = Get-Response "$root/$releaseId" $true 'application/vnd.github+json'
+            $code = [int]$resp.StatusCode
+            if ($code -ne 200) { throw 'Parent release unavailable.' }
+            $rel = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            $resp.Dispose(); $resp = $null
+            $member = @($rel.assets | Where-Object { $_.id -eq $assetId })
+            if ($rel.id -ne $releaseId -or $rel.draft -ne $true -or $rel.tag_name -cne 'ci-pgo-e08b2945' -or
+                $member.Count -ne 1 -or $member[0].name -cne 'recovered-verified.profdata' -or
+                $member[0].state -cne 'uploaded' -or $member[0].size -ne $length -or $member[0].digest -cne "sha256:$expected") {
+              throw 'Release or membership metadata mismatch.'
+            }
+            $stage = 'checking anonymous denial'; $code = 0
+            $resp = Get-Response $assetUri $false 'application/octet-stream'
+            $code = [int]$resp.StatusCode
+            if ($code -ne 404) { throw 'Private access was not established.' }
+            $resp.Dispose(); $resp = $null
+            $stage = 'authenticating asset download'; $code = 0
+            $resp = Get-Response $assetUri $true 'application/octet-stream'
+            $code = [int]$resp.StatusCode
+            if ($code -eq 302) {
+              $target = $resp.Headers.Location
+              if (-not $target -or -not $target.IsAbsoluteUri -or $target.Scheme -cne 'https' -or
+                  $target.Port -ne 443 -or $target.UserInfo -or $target.Fragment -or
+                  $target.Host -cnotin @('release-assets.githubusercontent.com','objects.githubusercontent.com')) {
+                throw 'Unapproved release storage redirect.'
+              }
+              $resp.Dispose(); $resp = $null
+              $stage = 'receiving asset from approved storage'; $code = 0
+              # No auth, no cookies, no further redirects. Never log the signed Location.
+              $resp = Get-Response $target $false 'application/octet-stream'
+              $code = [int]$resp.StatusCode
+            }
+            if ($code -ne 200) { throw 'Content unavailable.' }
+            $stage = 'verifying bytes'; $code = 200
+            if ($null -ne $resp.Content.Headers.ContentLength -and $resp.Content.Headers.ContentLength -ne $length) { throw 'Unexpected content length.' }
+            $out = [IO.File]::Open($dest, 'CreateNew', 'Write', 'None'); $created = $true
+            try {
+              $stream = $resp.Content.ReadAsStream()
+              $buf = [byte[]]::new(65536); $total = 0
+              while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $n
+                if ($total -gt $length) { throw 'Oversized asset.' }
+                $out.Write($buf, 0, $n)
+              }
+            } finally { $out.Dispose() }
+            if ($total -ne $length -or (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine $expected) { throw 'Size or digest mismatch.' }
+          } catch {
+            if ($created) { [IO.File]::Delete($dest) }
+            throw "Pinned private profile unavailable while $stage (HTTP $code). No signed URL, raw error, credential, or profile is logged; do not make the asset public."
+          } finally {
+            if ($resp) { $resp.Dispose() }
+            $client.Dispose()
+          }
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

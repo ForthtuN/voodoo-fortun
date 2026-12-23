@@ -9,5 +9,5 @@
 - Pre-merge: review the complete delta. Post-merge: manually dispatch public Windows Actions to test, build and verify that merged revision.
 - Deployment reuses only the hash-pinned profile; collecting, approving, and adopting newly trained profiles is outside this workflow.
 - New training requires independently attested LLVM profile_binary_id metadata from its producer; missing identity blocks collection and merging.
-- Draft access: protect the fortun-pgo environment for main; only the initial retrieval step receives any optional FORTUN_DRAFT_READ_TOKEN.
-- If needed, use an expiring Contents:read credential from a push-authorized actor, limited to this repository. Never publish the profile.
+- Dispatch needs no inputs or stored secret. The read-only job requests the pinned release and asset by their IDs.
+- Missing authenticated draft metadata, unexpected anonymous access, or a digest mismatch stops the build. No privileged fallback.
