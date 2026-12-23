@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/streamline.rs b/crates/larp-gpu/src/streamline.rs
-index 2cb15f83..d8c357eb 100644
+index 2cb15f83..b4ae9d2a 100644
 --- a/crates/larp-gpu/src/streamline.rs
 +++ b/crates/larp-gpu/src/streamline.rs
 @@ -1276,7 +1276,13 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) ->
@@ -10,7 +10,7 @@ index 2cb15f83..d8c357eb 100644
          let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
 +        if let Some(started) = started {
 +            tracing::info!(frame = crate::frame::current(), on, count = try_count, result,
-+                retain_resources = true, elapsed_us = started.elapsed().as_micros() as u64,
++                retain_resources = retain, elapsed_us = started.elapsed().as_micros() as u64,
 +                "DLSS-G diagnostic: SDK options transition");
 +        }
          if dlssg_result_ok(result) {

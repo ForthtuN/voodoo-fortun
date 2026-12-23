@@ -17,10 +17,23 @@ if (-not $raw.Count -or $raw.Count -gt 100 -or ($raw | Where-Object { $_.Length 
     throw 'No valid gameplay profiles. Use a fresh profile folder for this training build.'
 }
 if (($raw | Measure-Object -Property Length -Sum).Sum -gt 512MB) { throw 'Raw profiles exceed size limit.' }
+. (Join-Path $PSScriptRoot 'pgo-raw-identity.ps1')
+$llvm = Join-Path ((rustc --print sysroot).Trim()) 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $llvm -PathType Leaf)) { throw 'Matching Rust LLVM tools are missing.' }
 if (Test-Path -LiteralPath $OutputDir) { throw 'Collection directory must be new.' }
-New-Item -ItemType Directory -Path $OutputDir | Out-Null
 $zip = Join-Path $OutputDir 'vodka-pgo-raw.zip'
-Compress-Archive -LiteralPath $raw.FullName -DestinationPath $zip
+# Keep the checked files read-only to other Windows opens through compression.
+$held = [Collections.Generic.List[IO.FileStream]]::new()
+try {
+    foreach ($file in $raw) {
+        $held.Add([IO.File]::Open($file.FullName, 'Open', 'Read', 'Read'))
+    }
+    Assert-PgoRawBuildId $llvm ([string]$meta.profile_binary_id) @($raw.FullName)
+    New-Item -ItemType Directory -Path $OutputDir | Out-Null
+    Compress-Archive -LiteralPath $raw.FullName -DestinationPath $zip
+} finally {
+    foreach ($handle in $held) { $handle.Dispose() }
+}
 [ordered]@{
     commit = $meta.commit
     run_id = [string]$meta.run_id

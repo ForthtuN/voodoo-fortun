@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
-index d3805e51..36858639 100644
+index d3805e51..fe030780 100644
 --- a/crates/larp-gpu/src/pipeline/blobs.rs
 +++ b/crates/larp-gpu/src/pipeline/blobs.rs
 @@ -758,13 +758,22 @@ pub(super) fn pipeline(
@@ -41,20 +41,18 @@ index d3805e51..36858639 100644
      COUNTS.without[kind].add(created.elapsed());
      MADE.fetch_add(1, Relaxed);
      crate::drivercache::uncached_pipeline_created();
-@@ -840,6 +851,8 @@ pub(super) fn pipeline(
+@@ -840,8 +851,13 @@ pub(super) fn pipeline(
      });
      drop(getting);
      COUNTS.get_blob.add(asked.elapsed());
 +    super::make::stall_stage_end(Some(asked), "get_cached_blob", name);
-+    let queuing = super::make::stall_stage_start();
      match blob {
-         Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
++        Ok(blob) if !blob.is_empty() => {
++            let queuing = super::make::stall_stage_start();
++            queue(name, blob, replace);
++            super::make::stall_stage_end(queuing, "blob_writer_queue", name);
++        }
          Ok(_) => {
-@@ -851,6 +864,7 @@ pub(super) fn pipeline(
-             }
+             COUNTS.blob_failed.fetch_add(1, Relaxed);
          }
-     }
-+    super::make::stall_stage_end(queuing, "blob_writer_queue", name);
-     Ok(pso)
- }
- 

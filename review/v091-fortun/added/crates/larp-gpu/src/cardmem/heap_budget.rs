@@ -8,9 +8,9 @@ use std::sync::OnceLock;
 pub(super) fn with_look<R>(read: impl FnOnce(Option<Figures>, u64) -> R) -> R {
     let mut look = super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     super::refresh_look(&mut look);
-    // Newly published and in-flight copy slabs are not in the last DXGI sample.
+    // Texture heaps and newly published/in-flight copy slabs can grow after the sample.
     let figures = look.figures.map(|mut f| {
-        f.used = f.used.saturating_add(look.slab_growth());
+        f.used = f.used.saturating_add(look.backing_growth());
         f
     });
     read(figures, look.heaps)

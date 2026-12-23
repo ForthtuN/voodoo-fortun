@@ -85,51 +85,6 @@ pub(crate) fn reserve_limit(input: AdaptiveInput) -> usize {
     if ram >= floor { EMPTY_CAP } else { 1 }
 }
 
-/// The cap includes a speculative creation in flight. Existing trim code
-/// must still remove only fully empty heaps and leave live slots untouched.
-pub(crate) fn retained_limit(limit: usize, reserved: bool) -> usize {
-    limit.min(EMPTY_CAP - usize::from(reserved))
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AdmissionInput {
-    /// Sampled immediately before optional driver work. Unknown fails closed.
-    pub(crate) available_ram: Option<u64>,
-    pub(crate) empty_heaps: usize,
-    pub(crate) reserved: bool,
-    pub(crate) limit: usize,
-    pub(crate) fits: bool,
-    pub(crate) refused: bool,
-    pub(crate) mandatory_pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
-    Make,
-    AlreadyFit,
-    Refused,
-    Busy,
-    Pressure,
-    Cap,
-}
-
-/// Optional admission only. Caller must hold the existing try-only growth
-/// gate for its authoritative decision/reservation, and repeat the existing
-/// RAM/fit/refusal/cap checks before publication. No sleep or quiet period.
-/// `reserved` excludes this caller's own reservation on publication recheck.
-pub(crate) fn admission(input: AdmissionInput) -> Admission {
-    if input.fits { return Admission::AlreadyFit; }
-    if input.refused { return Admission::Refused; }
-    if input.mandatory_pending { return Admission::Busy; }
-    if !input.available_ram.is_some_and(|ram| ram >= RAM_FLOOR + HEAP_BYTES) {
-        return Admission::Pressure;
-    }
-    if input.reserved || input.empty_heaps >= input.limit.min(EMPTY_CAP) {
-        return Admission::Cap;
-    }
-    Admission::Make
-}
-
 /// A required fence may be credited only after its completion. This is
 /// advisory evidence, never authority to return a live piece to the pool.
 /// Pass (0,0) for already-authoritative empty heaps where no fence is needed.
@@ -762,26 +717,6 @@ mod tests {
         obs.note_reuse(100);
         assert!(obs.recently_reused(100 + REUSE_RECENT_MS));
         assert!(!obs.recently_reused(101 + REUSE_RECENT_MS));
-    }
-
-    #[test]
-    fn admission_never_exceeds_two_including_reservation() {
-        let input = AdmissionInput {
-            available_ram: Some(RAM_FLOOR + HEAP_BYTES), empty_heaps: 1,
-            reserved: false, limit: 2, fits: false, refused: false, mandatory_pending: false,
-        };
-        assert_eq!(admission(input), Admission::Make);
-        assert_eq!(admission(AdmissionInput { empty_heaps: 2, limit: usize::MAX, ..input }), Admission::Cap);
-        assert_eq!(admission(AdmissionInput { reserved: true, ..input }), Admission::Cap);
-        assert_eq!(admission(AdmissionInput { limit: 1, ..input }), Admission::Cap);
-        assert_eq!(admission(AdmissionInput { available_ram: None, ..input }), Admission::Pressure);
-        assert_eq!(admission(AdmissionInput { available_ram: Some(RAM_FLOOR + HEAP_BYTES - 1), ..input }), Admission::Pressure);
-        assert_eq!(admission(AdmissionInput { mandatory_pending: true, ..input }), Admission::Busy);
-        assert_eq!(admission(AdmissionInput { refused: true, ..input }), Admission::Refused);
-        assert_eq!(admission(AdmissionInput { fits: true, ..input }), Admission::AlreadyFit);
-        assert_eq!(retained_limit(2, true), 1);
-        assert_eq!(retained_limit(2, false), 2);
-        assert_eq!(retained_limit(1, true), 1);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
-index 920ab729..46ef56ca 100644
+index 920ab729..7eae1591 100644
 --- a/crates/larp-gpu/src/list/thin.rs
 +++ b/crates/larp-gpu/src/list/thin.rs
 @@ -4752,6 +4752,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
@@ -10,3 +10,14 @@ index 920ab729..46ef56ca 100644
      // SAFETY: the title passes one of our lists.
      let kind = unsafe { (*this.cast::<List>()).kind };
      locked_front(this).begin(kind, pipeline);
+@@ -5438,9 +5439,7 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
+                 // Behind another recording in its list ([`carriers`]).
+                 super::reset_segment(list, w[0] as This);
+             } else {
+-                // (Only whether there is an allocator is looked at.)
+-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+-                super::reset(list, allocator, w[0] as This);
++                super::reset_recording(list, w[0] as This);
+             }
+         }
+         CLOSE => {

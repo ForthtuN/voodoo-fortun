@@ -185,7 +185,7 @@ fn simulate(case:&Case, policy:Policy, serial:bool) -> ResultRow {
         row.texture_max=row.texture_max.max(delay);
         row.texture_sum+=delay;
         if optional {
-            let overlap_start=t.admitted.unwrap().max(upload.admitted.unwrap());
+            let overlap_start=t.start.unwrap().max(upload.start.unwrap());
             let overlap_end=t.end.unwrap().min(upload.end.unwrap());
             row.overlap+=overlap_end.saturating_sub(overlap_start);
         }
@@ -284,6 +284,7 @@ fn v33_lookahead_no_prior_and_second_optional_fallback() {
         let second=simulate(&c[1],Policy::Cross,serial);
         let deferred=simulate(&c[1],Policy::Recent(500),serial);
         assert_eq!(second.joined,1);
+        assert_eq!(second.overlap, if serial { 0 } else { 764 });
         assert_eq!(deferred.mandatory_creates,1);
         assert!(deferred.upload_latency>second.upload_latency);
     }

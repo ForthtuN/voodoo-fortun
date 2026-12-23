@@ -70,7 +70,7 @@ pub(super) fn give<T: Send + 'static>(
     let mut skipped = false;
     let (mut spare, release_card) = if fast && !chunks.iter().any(|(chunk, _)| is_card(chunk)) {
         let guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.first.iter().chain(&guard.full).any(&is_card) {
+        if guard.surplus.card_bytes == 0 && !guard.first.iter().chain(&guard.full).any(&is_card) {
             skipped = true;
             (guard, false)
         } else {
@@ -98,8 +98,14 @@ pub(super) fn give<T: Send + 'static>(
                 spare.prev_min[bin] = spare.prev_min[bin].min(spare.unused[bin]);
             }
         }
+        let parked = spare.surplus.card_bytes;
+        if parked != 0 {
+            evicted.extend(spare.surplus.parked.extract_if(.., |p| p.card).map(|p| (p.buffer, p.size)));
+            spare.surplus.bytes -= parked;
+            spare.surplus.card_bytes = 0;
+        }
         alive[3].fetch_sub(evicted.len() as u64, Ordering::Relaxed);
-        alive[4].fetch_sub(bytes, Ordering::Relaxed);
+        alive[4].fetch_sub(bytes + parked, Ordering::Relaxed);
     }
 
     let frame = crate::frame::current();
@@ -180,6 +186,24 @@ mod tests {
         assert_eq!(p.take(SCRATCH_FIRST), None);
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,4)));
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,2)));
+    }
+
+    #[test]
+    fn fast_pressure_evicts_parked_card_only() {
+        let pool = Mutex::new(Spare::with_card(|c: &bool| *c));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let mut parked = vec![(true, SCRATCH_FIRST), (false, SCRATCH_FIRST)];
+        let frame = crate::frame::current();
+        pool.lock().unwrap().surplus.park(&mut parked, frame, |_| true, |card| *card);
+        for i in [1,3] { alive[i].store(2, Ordering::Relaxed); }
+        for i in [2,4] { alive[i].store(2*SCRATCH_FIRST, Ordering::Relaxed); }
+        give(&mut Vec::new(), &pool, &alive, |c| *c, || true, true);
+        let mut spare = pool.lock().unwrap();
+        assert_eq!(spare.surplus.card_bytes, 0);
+        assert_eq!(spare.surplus.bytes, SCRATCH_FIRST);
+        assert_eq!(spare.surplus.take(SCRATCH_FIRST), Some(false));
+        for i in [1,3] { assert_eq!(alive[i].load(Ordering::Relaxed), 1); }
+        for i in [2,4] { assert_eq!(alive[i].load(Ordering::Relaxed), SCRATCH_FIRST); }
     }
 
     #[test]

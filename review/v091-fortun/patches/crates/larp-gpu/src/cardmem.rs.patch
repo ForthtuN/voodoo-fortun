@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
-index ca67188b..d8f25ca6 100644
+index ca67188b..1603080a 100644
 --- a/crates/larp-gpu/src/cardmem.rs
 +++ b/crates/larp-gpu/src/cardmem.rs
 @@ -52,6 +52,8 @@ pub(crate) mod placeline;
@@ -71,29 +71,70 @@ index ca67188b..d8f25ca6 100644
      refresh_look(&mut look);
      let Some(f) = look.figures else { return true };
 +    if perf_5496_enabled() {
-+        return heap_budget::admit_copy(f, bytes, Look::copy_cap(f).saturating_sub(look.slab_growth()));
++        return heap_budget::admit_copy(f, bytes, Look::copy_cap(f).saturating_sub(look.backing_growth()));
 +    }
      if bytes > look.room(f) {
          return false;
      }
-@@ -866,6 +896,9 @@ impl Look {
+@@ -866,7 +896,14 @@ impl Look {
      }
  
      fn room(&self, f: Figures) -> u64 {
+-        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
++        self.room_with_cap(f, Self::copy_cap(f))
++    }
++
++    fn room_with_cap(&self, f: Figures, cap: u64) -> u64 {
 +        if perf_5496_enabled() {
-+            return Self::copy_cap(f).saturating_sub(f.used).saturating_sub(heap_budget::total()).saturating_sub(self.slab_growth());
++            return cap.saturating_sub(f.used).saturating_sub(heap_budget::total()).saturating_sub(self.backing_growth());
 +        }
-         self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
++        self.room_under(f, cap, crate::ownedslab::reserved())
      }
  
-@@ -890,6 +923,10 @@ impl Look {
+     fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
+@@ -890,6 +927,15 @@ impl Look {
              copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
          }
      }
 +
-+    fn slab_growth(&self) -> u64 {
-+        crate::ownedslab::reserved().saturating_sub(self.slabs)
++    fn backing_growth(&self) -> u64 {
++        let heaps = crate::texheap::bytes().map_or(0, |[allocated, _]| allocated);
++        self.backing_growth_since(heaps, crate::ownedslab::reserved())
++    }
++
++    fn backing_growth_since(&self, heaps: u64, slabs: u64) -> u64 {
++        heaps.saturating_sub(self.heaps).saturating_add(slabs.saturating_sub(self.slabs))
 +    }
  }
  
  /// Report the mover's own sample and charges, which can differ from a
+@@ -898,7 +944,7 @@ pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
+     let look = *LOOK.try_lock().ok()?;
+     let f = pressure_figures(look.figures)?;
+     let cap = Look::copy_cap(f);
+-    let room = look.room_under(f, cap, crate::ownedslab::reserved());
++    let room = look.room_with_cap(f, cap);
+     Some([f.used >> 20, cap >> 20, room >> 20])
+ }
+ 
+@@ -1069,8 +1115,8 @@ pub(crate) fn add(what: usize, n: u64) {
+ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+     let mb = |b: u64| b >> 20;
+-    let Some(f) = figures() else {
+-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
++    let Some(f) = last_figures() else {
++        return "; the card's budget: no cached sample available".to_owned();
+     };
+     let mut by = [0u64; CLASSES.len()];
+     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
+@@ -1198,6 +1244,9 @@ mod tests {
+         let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+         f.used = f.target() - slab - 3;
+         let l = Look { figures: Some(f), slabs: GIB, heaps: GIB, placed: 1, ..Look::default() };
++        assert_eq!(l.backing_growth_since(GIB + 2, GIB + slab), 2 + slab);
++        assert_eq!(l.backing_growth_since(GIB - 1, GIB + slab), slab);
++        assert_eq!(l.backing_growth_since(GIB + 2, GIB - 1), 2);
+         assert!(may_grow_after(l, Some(GIB + 2), GIB, slab));
+         assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, slab));
+         assert!(may_grow_after(l, Some(GIB + 2), GIB + slab, 0));

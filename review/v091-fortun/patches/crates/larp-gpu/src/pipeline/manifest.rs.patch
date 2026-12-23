@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
-index 10836167..9dd22291 100644
+index 10836167..ccbf1603 100644
 --- a/crates/larp-gpu/src/pipeline/manifest.rs
 +++ b/crates/larp-gpu/src/pipeline/manifest.rs
-@@ -74,6 +74,52 @@ const RUNTIME_ONLY: &[&str] = &[
+@@ -74,6 +74,53 @@ const RUNTIME_ONLY: &[&str] = &[
      // Profile storage is independent of pipeline descriptions. The actual
      // post-processing settings are hashed separately in identity_now.
      "LARP_DATA_DIR",
@@ -51,11 +51,12 @@ index 10836167..9dd22291 100644
 +    "LARP_HEAP_V31_PLACEMENT_DIAG",
 +    "LARP_HEAP_V31_TRACE",
 +    "LARP_HEAP_V32_TRACE",
++    "LARP_HEAP_TRACE_PATH",
 +    "LARP_HEAP_V33_TEXTURE_DIAG",
      "LARP_LOADED_DETILE",
      "LARP_SDL",
      "LARP_UPLOAD_ARENA_SHARED",
-@@ -165,6 +211,7 @@ const RUNTIME_ONLY: &[&str] = &[
+@@ -165,6 +212,7 @@ const RUNTIME_ONLY: &[&str] = &[
      "LARP_CORES",
      "LARP_AUDIO_CORES",
      "LARP_AUDIO_LOGICAL_CAP",
@@ -63,7 +64,7 @@ index 10836167..9dd22291 100644
      "LARP_AUDIO_BUFFER_MS",
      "LARP_AUDIO_MMCSS",
      "LARP_AUDIO_TIMING",
-@@ -268,6 +315,7 @@ const RUNTIME_ONLY: &[&str] = &[
+@@ -268,6 +316,7 @@ const RUNTIME_ONLY: &[&str] = &[
      "LARP_TRACY_WAIT",
      "LARP_WARM_MANIFEST",
      "LARP_STALL_S",
@@ -71,7 +72,7 @@ index 10836167..9dd22291 100644
      "LARP_STACKS",
      "LARP_STACKS_AT_KILL",
      "LARP_TITLE_WATCHDOG",
-@@ -1305,6 +1353,7 @@ mod tests {
+@@ -1305,6 +1354,7 @@ mod tests {
      #[test]
      fn the_environment_leaves_out_runtime_knobs() {
          let vars = [
@@ -79,7 +80,7 @@ index 10836167..9dd22291 100644
              "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
              "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
              "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
-@@ -1357,6 +1406,7 @@ mod tests {
+@@ -1357,6 +1407,7 @@ mod tests {
              decode(&bytes, &changed.identity())
          };
          for key in [
@@ -87,7 +88,7 @@ index 10836167..9dd22291 100644
              "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
              "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_KEY", "LARP_COLOR_FILTER", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
              "LARP_FG_SPIN_US", "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
-@@ -1394,6 +1444,7 @@ mod tests {
+@@ -1394,6 +1445,7 @@ mod tests {
              "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_FIRST_BIND_LOCK",
              "LARP_UW_MAP", "LARP_FRAME_RATE", "LARP_FRAME_PACING", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
              "LARP_SL_PRELOAD", "LARP_SWAPCHAIN_BUFFERS", "LARP_MEM_LOG", "LARP_LOG_FILE",
@@ -95,7 +96,7 @@ index 10836167..9dd22291 100644
              "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
              "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
              "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
-@@ -1433,6 +1484,7 @@ mod tests {
+@@ -1433,6 +1485,7 @@ mod tests {
              "LARP_FSR_PATH_EXTRA",
              "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
              "LARP_UW_MAP_UNKNOWN", "LARP_FG_SPIN_US_EXTRA", "LARP_FRAME_RATE_UNKNOWN", "LARP_FRAME_PACING_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
@@ -103,7 +104,7 @@ index 10836167..9dd22291 100644
              "LARP_SEND_AS_PREPARED_UNKNOWN",
              "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
          ] {
-@@ -1440,6 +1492,23 @@ mod tests {
+@@ -1440,6 +1493,23 @@ mod tests {
          }
      }
  
@@ -126,4 +127,21 @@ index 10836167..9dd22291 100644
 +
      #[test]
      fn runtime_switches_preserve_blob_and_manifest_identity() {
+         let base = parts();
+@@ -1676,6 +1746,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn trace_destination_preserves_the_warm_manifest() {
++        let base = parts();
++        for path in ["first.htr", "replacement.htr"] {
++            let mut changed = base.clone();
++            changed.env.extend(blob_env([(OsString::from("LARP_HEAP_TRACE_PATH"), OsString::from(path))].into_iter()));
++            assert_eq!(base.identity(), changed.identity());
++        }
++    }
++
+     #[test]
+     fn swap_chain_submission_rt_and_turn_switches_preserve_the_warm_manifest() {
          let base = parts();

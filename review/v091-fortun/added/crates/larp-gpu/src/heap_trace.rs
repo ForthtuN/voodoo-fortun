@@ -324,6 +324,7 @@ fn binary_record(w: &mut impl Write, t: u64, thread: u64, code: u8, args: [u64;5
 // heap at a noninitial boundary.
 #[derive(Default)]
 struct Snapshot {
+    filtered: bool,
     heaps: BTreeMap<u64, u64>,
     cuts: BTreeMap<(u64,u64), u64>,
     fits: BTreeMap<u64, [u64;5]>,
@@ -332,7 +333,7 @@ struct Snapshot {
 }
 impl Snapshot {
     fn update(&mut self, r: Record) -> std::io::Result<Option<(u64,u64)>> {
-        let [a,b,c,_,_] = r.args;
+        let [a,b,c,d,_] = r.args;
         let mut spike = None;
         let valid = match r.event {
             Event::HeapInstall => c<4 && a>>32==c && b>0 && self.heaps.insert(a,b).is_none(),
@@ -363,7 +364,7 @@ impl Snapshot {
                     true
                 } else { false }
             }
-            Event::SourceWait => { if c>=SPIKE_NS { spike=Some((c,b)); } true }
+            Event::SourceWait => { if c>=SPIKE_NS { spike=Some((c,if self.filtered {d} else {b})); } true }
             _ => true,
         };
         if !valid || self.count().saturating_add(self.starts.len()) > SNAPSHOT_LIMIT {
@@ -659,7 +660,7 @@ fn report_retention(r:&Recorder, initial:Option<WindowMeta>, recent:&[Option<Win
 
 fn rolling_v32(r:&'static Recorder, manifest:&mut std::fs::File, base:&Path) -> std::io::Result<()> {
     writeln!(manifest,"Heap trace V3.2: filtered logical sources 1/5; contiguous windows in .initial.htr, .recent-0/1.htr, .spike-0/1.htr; .loss.htr invalid. No complete session claim.")?;
-    let mut state=Snapshot::default();
+    let mut state=Snapshot {filtered:true,..Snapshot::default()};
     let mut chunk=Chunk::new(0,&state)?;
     let mut history:VecDeque<Arc<Chunk>>=VecDeque::with_capacity(V32_WINDOW_CHUNKS+1);
     let mut initial=None;
@@ -1240,8 +1241,15 @@ mod tests {
         assert_eq!(spike_slot(&[Some(expanded),None],separate),Some(1));
         assert_eq!(interval_union(vec![(0,100),(50,150),(1000,1200)]),350);
     }
+    #[test]
+    fn wait_source_follows_record_layout() {
+        let r=record(Event::SourceWait,[0,8,SPIKE_NS,5,0]);
+        assert_eq!(Snapshot::default().update(r).unwrap(),Some((SPIKE_NS,8)));
+        assert_eq!(Snapshot {filtered:true,..Snapshot::default()}.update(r).unwrap(),Some((SPIKE_NS,5)));
+    }
+
     fn high_rate_window() -> Window {
-        let mut state=Snapshot::default();
+        let mut state=Snapshot {filtered:true,..Snapshot::default()};
         let h=1u64<<32;
         let n=64*1024;
         state.update(record(Event::HeapInstall,[h,128*1024*1024,1,0,0])).unwrap();
@@ -1291,6 +1299,7 @@ mod tests {
         assert_eq!(w.meta.next-w.meta.first,3*V32_CHUNK_EVENTS);
         assert_eq!(w.meta.spike.unwrap().next,w.meta.first+2*V32_CHUNK_EVENTS);
         assert_eq!(w.meta.spike.unwrap().elapsed,379_000_000);
+        assert_eq!(w.meta.spike.unwrap().source,5);
         assert_eq!(w.chunks[0].snapshot.len(),2*56);
         assert_eq!(w.chunks[1].first,w.chunks[0].next);
         assert_eq!(w.chunks[2].first,w.chunks[1].next);

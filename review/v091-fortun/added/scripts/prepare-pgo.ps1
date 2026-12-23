@@ -64,6 +64,9 @@ try {
 $raw = @(Get-ChildItem -LiteralPath $rawDir -File -Filter '*.profraw')
 $llvm = Join-Path ((rustc --print sysroot).Trim()) 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
 if (-not (Test-Path -LiteralPath $llvm -PathType Leaf)) { throw 'Matching Rust LLVM tools are missing.' }
+. (Join-Path $PSScriptRoot 'pgo-raw-identity.ps1')
+# Recheck each extracted member against CI's artifact, not collector claims.
+Assert-PgoRawBuildId $llvm ([string]$meta.profile_binary_id) @($raw.FullName)
 $merged = Join-Path $OutputDir 'vodka.profdata'
 & $llvm merge -o $merged @($raw.FullName) | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Profile merge failed.' }

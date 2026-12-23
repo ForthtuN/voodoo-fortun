@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index c0ed7fe6..26a68940 100644
+index c0ed7fe6..25a6f0e0 100644
 --- a/crates/larp-gpu/src/pipeline/make.rs
 +++ b/crates/larp-gpu/src/pipeline/make.rs
-@@ -42,6 +42,39 @@ use super::host::{GraphicsState, HostPipeline};
+@@ -42,6 +42,51 @@ use super::host::{GraphicsState, HostPipeline};
  
  mod prebind;
  
@@ -27,22 +27,34 @@ index c0ed7fe6..26a68940 100644
 +}
 +
 +pub(super) fn stall_stage_end(started: Option<Instant>, stage: &'static str, detail: &str) {
-+    if let Some(took) = started.map(|t| t.elapsed()) {
-+        if !stall_diag_enabled() {
-+            return;
-+        }
++    if let Some(started) = started.filter(|_| stall_diag_enabled()) {
 +        STALL_STAGES.with(|stages| {
 +            if let Some(stages) = stages.borrow_mut().as_mut() {
++                let took = started.elapsed();
 +                stages.push((stage, detail.to_owned(), took.as_micros() as u64));
 +            }
 +        });
 +    }
 +}
 +
++pub(super) struct StallStage(&'static str, Option<Instant>);
++
++impl StallStage {
++    pub(super) fn begin(stage: &'static str) -> Self {
++        Self(stage, stall_stage_start())
++    }
++}
++
++impl Drop for StallStage {
++    fn drop(&mut self) {
++        stall_stage_end(self.1, self.0, "");
++    }
++}
++
  /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
  const TIER_NONE: u8 = 0;
  /// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
-@@ -396,6 +429,8 @@ pub(crate) struct Pending {
+@@ -396,6 +441,8 @@ pub(crate) struct Pending {
      shaders: Vec<Arc<Shader>>,
      pub(crate) graphics: Option<Arc<GraphicsState>>,
      queue_state: AtomicU8,
@@ -51,7 +63,7 @@ index c0ed7fe6..26a68940 100644
      owner: AtomicU64,
      /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
      preload_tier: AtomicU8,
-@@ -459,6 +494,7 @@ impl Pending {
+@@ -459,6 +506,7 @@ impl Pending {
              shaders,
              graphics,
              queue_state: AtomicU8::new(NOT_QUEUED),
@@ -59,7 +71,7 @@ index c0ed7fe6..26a68940 100644
              owner: AtomicU64::new(0),
              preload_tier: AtomicU8::new(tier),
              made: OnceLock::new(),
-@@ -483,6 +519,7 @@ impl Pending {
+@@ -483,6 +531,7 @@ impl Pending {
              shaders: base.shaders.clone(),
              graphics: None,
              queue_state: AtomicU8::new(NOT_QUEUED),
@@ -67,7 +79,7 @@ index c0ed7fe6..26a68940 100644
              owner: AtomicU64::new(0),
              preload_tier: AtomicU8::new(TIER_NONE),
              made: OnceLock::new(),
-@@ -584,6 +621,7 @@ impl Pending {
+@@ -584,6 +633,7 @@ impl Pending {
          // pipelines bypass warming (`keep_preload`) so their host PSOs are
          // loaded from disk blobs into RAM at startup, eliminating multi-second
          // mid-gameplay draw-thread stalls.
@@ -75,7 +87,7 @@ index c0ed7fe6..26a68940 100644
          let keep_preload = self.should_preload_keep();
          // Lazy mode has no obligation to populate a blob for a prediction
          // refused under pressure. A concurrent draw still wins under QUEUE.
-@@ -606,6 +644,7 @@ impl Pending {
+@@ -606,6 +656,7 @@ impl Pending {
              expected.as_deref().is_some_and(super::blobs::on_disk),
          );
          let skip = decision == super::manifest::Warm::Skip;
@@ -83,7 +95,7 @@ index c0ed7fe6..26a68940 100644
          let warmed = warm_or_make(
              skip,
              || {
-@@ -725,6 +764,12 @@ impl Pending {
+@@ -725,6 +776,12 @@ impl Pending {
      }
  
      fn make_with(&self, make: impl FnOnce(&Self)) {
@@ -96,7 +108,7 @@ index c0ed7fe6..26a68940 100644
          // OnceLock leaves an interrupted translation uninitialized. Publish
          // a terminal result for this PSO only. Preserve any existing answer.
          if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
-@@ -748,6 +793,20 @@ impl Pending {
+@@ -748,6 +805,20 @@ impl Pending {
                  "host pipeline: compilation panicked, marking this pipeline failed"
              );
          }
@@ -117,7 +129,7 @@ index c0ed7fe6..26a68940 100644
      }
  
      /// Whether it is a compute pipeline.
-@@ -3092,6 +3151,9 @@ impl Queue {
+@@ -3092,6 +3163,9 @@ impl Queue {
          if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
              return None;
          }
@@ -127,7 +139,7 @@ index c0ed7fe6..26a68940 100644
          p.queue_state.store(priority, Ordering::Relaxed);
          if priority == REQUESTED {
              self.requested.push_back(p.clone());
-@@ -3251,6 +3313,9 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
+@@ -3251,6 +3325,9 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
      {
          return false;
      }

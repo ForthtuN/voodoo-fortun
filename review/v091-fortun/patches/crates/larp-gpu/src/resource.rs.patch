@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
-index 752c2402..d47de6ca 100644
+index 752c2402..20399b36 100644
 --- a/crates/larp-gpu/src/resource.rs
 +++ b/crates/larp-gpu/src/resource.rs
 @@ -2706,6 +2706,8 @@ fn host_texture(
@@ -26,7 +26,7 @@ index 752c2402..d47de6ca 100644
          let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
          // SAFETY: a description of the host's layout, a clear value of the
          // same (format, then color or depth and stencil), the formats as
-@@ -2837,13 +2847,16 @@ fn host_texture(
+@@ -2837,13 +2847,17 @@ fn host_texture(
      match made {
          Ok(Some(t)) => {
              // (One placed in the alias pool's heap is counted with the heap.)
@@ -42,6 +42,7 @@ index 752c2402..d47de6ca 100644
 +            if !pooled.get() {
 +                if let Some(h) = placed {
 +                    crate::hostmem::heap(crate::hostmem::Pool::Textures, &h);
++                    crate::residency::heap_priority(&host.device, &h, true);
 +                } else {
 +                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
 +                    if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {

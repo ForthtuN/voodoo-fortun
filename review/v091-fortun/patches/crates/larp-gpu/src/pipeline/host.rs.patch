@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
-index 3367e336..9c97a2d3 100644
+index 3367e336..694b35e5 100644
 --- a/crates/larp-gpu/src/pipeline/host.rs
 +++ b/crates/larp-gpu/src/pipeline/host.rs
 @@ -1604,16 +1604,23 @@ impl HostPipeline {
@@ -31,7 +31,7 @@ index 3367e336..9c97a2d3 100644
          if compute.is_none() && g.is_none() {
              return refuse("graphics state not kept (plain description)", shaders);
          }
-+        let root_preparing = crate::pipeline::make::stall_stage_start();
++        let root_preparing = crate::pipeline::make::StallStage::begin("root_prepare");
          let host = host()?;
          let any_stage_stores = stages
              .iter()
@@ -39,7 +39,7 @@ index 3367e336..9c97a2d3 100644
          let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
          let root_dwords = root_param_dwords(&params);
          let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
-+        crate::pipeline::make::stall_stage_end(root_preparing, "root_prepare", "");
++        drop(root_preparing);
          if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
              if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
                  let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();

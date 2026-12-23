@@ -2,7 +2,7 @@
 //! counts and selected tuples are the primary load-independent metrics.
 //! CPU cycles are thread-accounted cycles, not CPU microseconds. Timings
 //! include timer/API cost and cache effects; wall time includes scheduling.
-use super::{Free, Kind, Pool, SearchChoice, SearchWork, choose_piece, fullest_fit_fast_counted, fullest_fit_legacy};
+use super::{Free, Kind, Pool, SearchChoice, SearchWork, fullest_fit_fast_counted, fullest_fit_legacy};
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -158,12 +158,11 @@ impl Snapshot {
 macro_rules! totals {
     ($($field:ident),+ $(,)?) => {
         #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-        pub(super) struct Totals { $($field: u64,)+ max_observer_ns: u64, max_capture_ns: u64, max_replay_ns: u64 }
+        pub(super) struct Totals { $($field: u64,)+ max_capture_ns: u64, max_replay_ns: u64 }
         impl Totals {
-            const ZERO: Self = Self { $($field: 0,)+ max_observer_ns: 0, max_capture_ns: 0, max_replay_ns: 0 };
+            const ZERO: Self = Self { $($field: 0,)+ max_capture_ns: 0, max_replay_ns: 0 };
             fn add(&mut self, a: Self) {
                 $(self.$field = self.$field.saturating_add(a.$field);)+
-                self.max_observer_ns = self.max_observer_ns.max(a.max_observer_ns);
                 self.max_capture_ns = self.max_capture_ns.max(a.max_capture_ns);
                 self.max_replay_ns = self.max_replay_ns.max(a.max_replay_ns);
             }
@@ -175,11 +174,10 @@ totals!(
     legacy_heaps, fast_heaps, legacy_holes, fast_holes,
     legacy_wall_ns, fast_wall_ns, cycle_pairs, legacy_cycles, fast_cycles,
     empty_wall_ns, empty_cycles, cycle_fast_wins, cycle_fast_losses,
-    pool_acquire_ns, observer_ns, oversized,
+    pool_acquire_ns, oversized,
     snapshot_captures, capture_ns, rebuild_ns, replay_ns,
 );
 
-static TOTALS: Mutex<[[Totals; 2]; 4]> = Mutex::new([[Totals::ZERO; 2]; 4]);
 static REPLAY_TOTALS: Mutex<[[Totals; 2]; 4]> = Mutex::new([[Totals::ZERO; 2]; 4]);
 static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static CAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -194,37 +192,6 @@ pub(super) fn driver_create(kind: Kind, optional: bool, wall: u64, ok: bool) {
     s[1].fetch_add(u64::from(!ok), Relaxed);
     s[2].fetch_add(wall, Relaxed);
     s[3].fetch_max(wall, Relaxed);
-}
-
-// Called under the original POOLS guard. No new lock, allocation, logging,
-// heap creation or mutation. Only the configured search result is used.
-#[allow(dead_code)]
-pub(super) fn compare(
-    pool: &Pool, len: u64, fast_first: bool, active_fast: bool,
-    wait_ns: u64,
-) -> (SearchChoice, Totals) {
-    let observer = Instant::now();
-    if pool.heaps.len() > MAX_SLOTS ||
-        pool.heaps.iter().flatten().map(|h| h.free.pieces.len()).sum::<usize>() > MAX_HOLES
-    {
-        let elapsed = ns(observer.elapsed());
-        return (choose_piece(pool, len, active_fast), Totals {
-            oversized: 1, observer_ns: elapsed, max_observer_ns: elapsed, ..Totals::ZERO
-        });
-    }
-    let best_fit = crate::perf_flags::heap_tuning();
-    let heaps = || pool.heaps.iter().enumerate().filter_map(|(i, h)| Some((i, &h.as_ref()?.free)));
-    // Time the real uncounted search functions. Count visits separately.
-    let legacy = || choose_piece(pool, len, false);
-    let fast = || choose_piece(pool, len, true);
-    let (actual, mut totals) = measure_pair(heaps, legacy, fast, len, best_fit, fast_first, active_fast, None, wait_ns);
-    // Approximate added lock hold time above the configured search alone.
-    let elapsed = ns(observer.elapsed()).saturating_sub(if active_fast {
-        totals.fast_wall_ns
-    } else { totals.legacy_wall_ns });
-    totals.observer_ns = elapsed;
-    totals.max_observer_ns = elapsed;
-    (actual, totals)
 }
 
 // Called only after POOLS has been dropped. The actual choice is authoritative
@@ -247,14 +214,14 @@ pub(super) fn compare_snapshot(
     let heaps = || rebuilt.iter().enumerate().filter_map(|(i, h)| Some((i, h.as_ref()?)));
     let legacy = || fullest_fit_legacy::<false>(heaps(), len, best_fit, &mut SearchWork::default());
     let fast = || fullest_fit_fast_counted::<false>(heaps(), len, best_fit, &mut SearchWork::default());
-    let (_, mut totals) = measure_pair(heaps, legacy, fast, len, best_fit, fast_first, active_fast, Some(actual), wait_ns);
+    let mut totals = measure_pair(heaps, legacy, fast, len, best_fit, fast_first, active_fast, actual, wait_ns);
     drop(rebuilt);
     drop(snapshot);
     totals.snapshot_captures = 1;
     totals.capture_ns = capture_ns;
     totals.max_capture_ns = capture_ns;
     totals.rebuild_ns = rebuild_ns;
-    totals.replay_ns = ns(start.elapsed());
+    totals.replay_ns = ns(start.elapsed()).saturating_sub(rebuild_ns);
     totals.max_replay_ns = totals.replay_ns;
     totals
 }
@@ -264,9 +231,8 @@ fn measure_pair<'a, I: Iterator<Item = (usize, &'a Free)>>(
     legacy: impl FnOnce() -> SearchChoice,
     fast: impl FnOnce() -> SearchChoice,
     len: u64, best_fit: bool, fast_first: bool, active_fast: bool,
-    // Some(None) means the real search missed, distinct from no supplied result.
-    authoritative: Option<SearchChoice>, wait_ns: u64,
-) -> (SearchChoice, Totals) {
+    actual: SearchChoice, wait_ns: u64,
+) -> Totals {
     let (a, b) = if fast_first {
         let b = timed(fast);
         (timed(legacy), b)
@@ -278,11 +244,10 @@ fn measure_pair<'a, I: Iterator<Item = (usize, &'a Free)>>(
     let mut new = SearchWork::default();
     let ac = fullest_fit_legacy::<true>(heaps(), len, best_fit, &mut old);
     let bc = fullest_fit_fast_counted::<true>(heaps(), len, best_fit, &mut new);
-    let actual = authoritative.unwrap_or(if active_fast { b.0 } else { a.0 });
     // Empty timing region: calibration, never automatically subtracted.
     let (_, empty_wall, empty_cpu) = timed(|| None);
     let cycle_pair = a.2.zip(b.2).zip(empty_cpu);
-    (actual, Totals {
+    Totals {
         samples: 1, active_fast: u64::from(active_fast),
         matched: u64::from(a.0 == actual && b.0 == actual && ac == actual && bc == actual),
         hits: u64::from(actual.is_some()), requested_bytes: len,
@@ -294,13 +259,12 @@ fn measure_pair<'a, I: Iterator<Item = (usize, &'a Free)>>(
         cycle_fast_wins: u64::from(cycle_pair.is_some_and(|p| p.0.1 < p.0.0)),
         cycle_fast_losses: u64::from(cycle_pair.is_some_and(|p| p.0.1 > p.0.0)),
         pool_acquire_ns: wait_ns, ..Totals::ZERO
-    })
+    }
 }
 
 // Called only after unlocking POOLS. Never wait for the reporting lock.
 pub(super) fn record(kind: Kind, fast_first: bool, sample: Totals) {
-    let target = if sample.snapshot_captures != 0 { &REPLAY_TOTALS } else { &TOTALS };
-    if let Ok(mut totals) = target.try_lock() {
+    if let Ok(mut totals) = REPLAY_TOTALS.try_lock() {
         totals[kind as usize][usize::from(fast_first)].add(sample);
     } else {
         DROPPED[kind as usize].fetch_add(1, Relaxed);
@@ -312,7 +276,6 @@ pub(super) fn report() {
     if !search && !crate::perf_flags::heap_lock_diag() { return; }
     // The existing reporting cadence is approximately five seconds.
     for budget in &BUDGET { budget.store(PAIRS_PER_REPORT, Relaxed); }
-    let snapshot = TOTALS.try_lock().ok().map(|t| *t);
     let replay = REPLAY_TOTALS.try_lock().ok().map(|t| *t);
     let best_fit = crate::perf_flags::heap_tuning();
     // Log only after releasing diagnostic lock. Never scan POOLS here.
@@ -333,14 +296,13 @@ pub(super) fn report() {
             tracing::info!(kind = LABELS[i], dropped, capped, "heap paired search coverage cumulative");
         }
     }
-    for (is_replay, snapshot) in [(false, snapshot), (true, replay)] {
-        let Some(snapshot) = snapshot else { continue };
+    if let Some(snapshot) = replay {
         for (i, orders) in snapshot.into_iter().enumerate() {
             for (order, t) in orders.into_iter().enumerate() {
                 if t.samples == 0 && t.oversized == 0 { continue; }
                 tracing::info!(
                     kind = LABELS[i], best_fit, fast_first = order != 0, samples = t.samples,
-                    replay = is_replay, timing_scope = if is_replay { "rebuilt_map_replay" } else { "live_pool" },
+                    replay = true, timing_scope = "rebuilt_map_replay",
                     active_fast = t.active_fast, matched = t.matched, hits = t.hits,
                     requested_bytes = t.requested_bytes, legacy_heaps = t.legacy_heaps,
                     fast_heaps = t.fast_heaps, legacy_holes = t.legacy_holes, fast_holes = t.fast_holes,
@@ -348,8 +310,7 @@ pub(super) fn report() {
                     cycle_pairs = t.cycle_pairs, legacy_cycles = t.legacy_cycles, fast_cycles = t.fast_cycles,
                     empty_wall_ns = t.empty_wall_ns, empty_cycles = t.empty_cycles,
                     cycle_fast_wins = t.cycle_fast_wins, cycle_fast_losses = t.cycle_fast_losses,
-                    pool_acquire_ns = t.pool_acquire_ns, observer_ns = t.observer_ns,
-                    max_observer_ns = t.max_observer_ns, oversized = t.oversized,
+                    pool_acquire_ns = t.pool_acquire_ns, oversized = t.oversized,
                     snapshot_captures = t.snapshot_captures, capture_ns = t.capture_ns,
                     max_capture_ns = t.max_capture_ns, rebuild_ns = t.rebuild_ns,
                     replay_ns = t.replay_ns, max_replay_ns = t.max_replay_ns,
@@ -375,14 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn aggregation_preserves_pairs_and_observer_max() {
+    fn aggregation_preserves_pairs_and_capture_max() {
         let mut a = Totals::ZERO;
         let b = Totals { samples: 1, matched: 1, cycle_pairs: 1, legacy_holes: 10,
-            fast_holes: 4, observer_ns: 100, max_observer_ns: 100, ..Totals::ZERO };
+            fast_holes: 4, capture_ns: 100, max_capture_ns: 100, ..Totals::ZERO };
         a.add(b);
-        a.add(Totals { observer_ns: 40, max_observer_ns: 40, oversized: 1, ..Totals::ZERO });
+        a.add(Totals { capture_ns: 40, max_capture_ns: 40, oversized: 1, ..Totals::ZERO });
         assert_eq!((a.samples, a.matched, a.cycle_pairs, a.legacy_holes, a.fast_holes), (1, 1, 1, 10, 4));
-        assert_eq!((a.observer_ns, a.max_observer_ns, a.oversized), (140, 100, 1));
+        assert_eq!((a.capture_ns, a.max_capture_ns, a.oversized), (140, 100, 1));
     }
 
     #[test]
