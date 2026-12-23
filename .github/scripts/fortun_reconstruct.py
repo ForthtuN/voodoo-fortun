@@ -52,7 +52,10 @@ sha = os.environ["GITHUB_SHA"]
 require(valid_id(sha) and oid(review, "rev-parse", "HEAD") == sha, "wrong review checkout")
 raw = from_review(BUNDLE + "manifest.json")
 manifest = json.loads(raw)
-require(manifest["upstream"] == UPSTREAM and manifest["base_commit"] == BASE and valid_id(manifest["local_candidate_commit"]), "unapproved base")
+require(manifest["upstream"] == UPSTREAM and manifest["base_commit"] == BASE, "unapproved base")
+# The private candidate commit is informational. CI cannot authenticate that
+# object and deliberately does not include its declared ID in the attestation.
+require(valid_id(manifest["local_candidate_commit"]), "malformed declared candidate reference")
 rows = manifest["changes"]
 require(isinstance(rows, list) and 0 < len(rows) <= 500, "invalid change count")
 candidate.mkdir()
@@ -114,5 +117,5 @@ git(candidate, "update-ref", "refs/heads/reviewed", commit)
 git(candidate, "checkout-index", "--all")
 require(not git(candidate, "status", "--porcelain"), "unclean materialized source")
 (proof / "source.json").write_text(json.dumps(dict(review_commit=sha, manifest_sha256=hashlib.sha256(raw).hexdigest(),
-    upstream=UPSTREAM, base_commit=BASE, candidate_reference=manifest["local_candidate_commit"],
+    upstream=UPSTREAM, base_commit=BASE, attestation_scope="reconstructed reviewed tree; not the private candidate commit",
     built_tree=tree, built_commit=commit, reviewed_paths=len(rows)), indent=2))
