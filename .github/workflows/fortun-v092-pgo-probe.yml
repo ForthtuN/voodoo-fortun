@@ -1,0 +1,87 @@
+name: FortuN 0.9.2 PGO mismatch attribution (no final link)
+on:
+  workflow_dispatch:
+
+# Deny by default. Only the main-only build gets ordinary repository read access.
+permissions: {}
+
+jobs:
+  probe:
+    # Fetch only public, digest-pinned inputs; no personal token or environment secret.
+    permissions:
+      contents: read
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Materialize reviewed source in a separate clean Git checkout
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          if ((git rev-parse HEAD:review/v092-fortun/manifest.json) -cne "efea122ada8e1aa4e8130e5e0d2c351b848715c9") { throw "Wrong training source." }
+          python -B .github/scripts/fortun_v092_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Prepare exact compiler and diagnostic wrapper
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $tc --profile minimal --component llvm-tools-preview
+          if ($LASTEXITCODE) { throw 'Pinned toolchain unavailable.' }
+          rustc "+$tc" .github/scripts/fortun_v092_probe.rs -o "$env:RUNNER_TEMP/fortun-probe.exe"
+          if ($LASTEXITCODE) { throw 'Cannot prepare compiler witness.' }
+
+      - name: Validate exact gameplay raw and merge using matching LLVM (nine regressions passed on same manifest)
+        timeout-minutes: 5
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          $src = Join-Path $env:RUNNER_TEMP 'fortun-source'
+          $identity = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'fortun-proof/source.json') | ConvertFrom-Json
+          if ($identity.built_tree -cne '3673dcde5e76e329f91ca3367d7f97d6e39f58e7' -or $identity.manifest_sha256 -cne 'da6b10e3130b79eedcfbf28bf1c2686c94ff961f15f499da8e177d2e3de65025') { throw 'Training tree mismatch.' }
+          $raw = Join-Path $env:RUNNER_TEMP 'play-28180.profraw'
+          curl.exe --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 20 --max-time 180 --max-filesize 10465688 --output $raw 'https://github.com/ForthtuN/voodoo-fortun/releases/download/pgo-v092-e8123dec/play-28180.profraw'
+          if ($LASTEXITCODE -ne 0 -or (Get-Item $raw).Length -ne 10465688 -or (Get-FileHash $raw).Hash -cne 'E8123DEC56D023E06FBEC42D9B25CAB090A17269C251FCE6FAC8C212C0380B68') { throw 'Raw profile mismatch.' }
+          $sysroot = (rustc "+$tc" --print sysroot).Trim()
+          $llvm = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
+          if (((rustc "+$tc" -vV) -join "`n") -notmatch 'LLVM version: 23\.1\.5') { throw 'LLVM mismatch.' }
+          $show = @(& $llvm show --binary-ids $raw 2>$null)
+          if ($LASTEXITCODE) { throw 'LLVM rejected gameplay raw.' }
+          $lines = @($show | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+          $i = [Array]::IndexOf($lines, 'Binary IDs:')
+          if ($i -lt 0 -or $lines.Count -ne $i+2 -or $lines[$i+1].ToLowerInvariant() -cne '9b92d844aa0a2b4d4c4c44205044422e') { throw 'Training COFF ID mismatch.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
+          & $llvm merge -o $dest $raw *> (Join-Path $env:RUNNER_TEMP 'fortun-merge.log')
+          if ($LASTEXITCODE -or !(Test-Path $dest)) { throw 'LLVM profile merge failed.' }
+          & $llvm show $dest *> (Join-Path $env:RUNNER_TEMP 'fortun-show.log')
+          if ($LASTEXITCODE) { throw 'LLVM merged profile unreadable.' }
+          (Get-FileHash $dest).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP 'fortun-merged.sha256')
+          Write-Host 'Gameplay raw digest, COFF ID, LLVM and reconstructed source verified; merged profile readable.'
+
+      - name: Compile dependency IR and final crate without final LTO/link
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          $src = Join-Path $env:RUNNER_TEMP 'fortun-source'
+          $env:RUSTC_WRAPPER = Join-Path $env:RUNNER_TEMP 'fortun-probe.exe'
+          $env:FORTUN_PROFILE = Join-Path $env:RUNNER_TEMP 'fortun-pinned.profdata'
+          $env:CARGO_ENCODED_RUSTFLAGS = @('-Ctarget-cpu=x86-64-v3', "-Cprofile-use=$env:FORTUN_PROFILE") -join [char]31
+          $env:RUSTFLAGS = $null
+          $env:CARGO_INCREMENTAL = '0'
+          $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'fortun-probe-target'
+          $env:VODKA_BUILD_ID = 'f6491f79e9a0-20261223225149'
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/fortun-probe-logs" | Out-Null
+          Write-Host 'Starting runtime dependencies and pre-link LLVM IR; no launcher or executable package.'
+          Push-Location $src
+          try {
+            cargo "+$tc" rustc --release --locked --target x86_64-pc-windows-msvc -p larp --bin vodka -- --emit=llvm-ir -Clto=off *> "$env:RUNNER_TEMP/fortun-probe-cargo.log"
+            $rc = $LASTEXITCODE
+          } finally { Pop-Location }
+          python -B .github/scripts/fortun_v092_probe.py $rc
+          if ($LASTEXITCODE) { throw 'Diagnostic probe did not establish exact attribution.' }
