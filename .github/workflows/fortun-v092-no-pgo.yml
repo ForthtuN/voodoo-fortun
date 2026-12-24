@@ -32,7 +32,7 @@ jobs:
       - name: Fetch and authenticate the official shader archive
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'fortun-official.zip'
-          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-time 300 --output $zip 'https://git.gtahub.st/skuza/vodka/releases/download/v0.9.2/vodka-win64.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-time 300 --output $zip 'https://git.gtahub.st/github/git.gtahub.st--archived--vodka/releases/download/v0.9.2/vodka-win64.zip'
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip).Hash -cne '8661734D7297ECF32F295C882F81F193D0ED5B208AA2A840608133D46A92FB3C') { throw 'Missing or incorrect official 0.9.2 archive.' }
 
       - name: Select upstream's Node.js 24 launcher toolchain

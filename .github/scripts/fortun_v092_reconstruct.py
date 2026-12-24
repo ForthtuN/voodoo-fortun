@@ -63,7 +63,7 @@ proof.mkdir()
 git(candidate, "init", "-q", "--initial-branch=reviewed")
 git(candidate, "config", "core.autocrlf", "false")
 git(candidate, "-c", "http.followRedirects=false", "fetch", "--quiet", "--depth=1", "--no-tags",
-    "--no-recurse-submodules", UPSTREAM + ".git", BASE)
+    "--no-recurse-submodules", "https://git.gtahub.st/github/git.gtahub.st--archived--vodka.git", BASE)
 require(oid(candidate, "rev-parse", "FETCH_HEAD") == BASE, "unexpected upstream commit")
 git(candidate, "read-tree", BASE)
 seen = set()
@@ -117,5 +117,5 @@ git(candidate, "update-ref", "refs/heads/reviewed", commit)
 git(candidate, "checkout-index", "--all")
 require(not git(candidate, "status", "--porcelain"), "unclean materialized source")
 (proof / "source.json").write_text(json.dumps(dict(review_commit=sha, manifest_sha256=hashlib.sha256(raw).hexdigest(),
-    upstream=UPSTREAM, base_commit=BASE, attestation_scope="reconstructed reviewed tree; not the private candidate commit",
+    upstream=UPSTREAM, fetch_upstream="https://git.gtahub.st/github/git.gtahub.st--archived--vodka.git", base_commit=BASE, attestation_scope="reconstructed reviewed tree; not the private candidate commit",
     built_tree=tree, built_commit=commit, reviewed_paths=len(rows)), indent=2))
