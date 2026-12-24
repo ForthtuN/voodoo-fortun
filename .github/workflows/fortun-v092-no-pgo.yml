@@ -1,0 +1,106 @@
+name: FortuN 0.9.2 portable (no PGO comparison)
+on:
+  workflow_dispatch:
+
+# Deny by default. Only the main-only build gets ordinary repository read access.
+permissions: {}
+
+jobs:
+  portable:
+    # Fetch only public, digest-pinned inputs; no personal token or environment secret.
+    permissions:
+      contents: read
+    if: github.repository == 'ForthtuN/voodoo-fortun' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Materialize reviewed source in a separate clean Git checkout
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Standard GitHub-hosted runner required.' }
+          if ((git rev-parse HEAD:review/v092-fortun/manifest.json) -cne "efea122ada8e1aa4e8130e5e0d2c351b848715c9") { throw "Wrong reviewed source." }
+          python -B .github/scripts/fortun_v092_reconstruct.py
+          if ($LASTEXITCODE) { throw 'Source reconstruction failed.' }
+
+      - name: Fetch and authenticate the official shader archive
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'fortun-official.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-time 300 --output $zip 'https://git.gtahub.st/skuza/vodka/releases/download/v0.9.2/vodka-win64.zip'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip).Hash -cne '8661734D7297ECF32F295C882F81F193D0ED5B208AA2A840608133D46A92FB3C') { throw 'Missing or incorrect official 0.9.2 archive.' }
+
+      - name: Select upstream's Node.js 24 launcher toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Prepare the pinned runtime compiler and release tools
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $tc --profile minimal --component llvm-tools-preview
+          if ($LASTEXITCODE) { throw 'Pinned toolchain/LLVM tools unavailable.' }
+          if ((node -p "process.versions.node.split('.')[0]") -ne '24') { throw 'Upstream requires Node 24.' }
+          npm install --global pnpm@11.21.0 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0 -or (pnpm --version).Trim() -cne '11.21.0') { throw 'Pinned upstream pnpm unavailable.' }
+
+      - name: Build exact runtime without PGO and verify its package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tc = '1.100.1-x86_64-pc-windows-msvc'
+          $src = Join-Path $env:RUNNER_TEMP 'fortun-source'
+          $proof = Join-Path $env:RUNNER_TEMP 'fortun-proof'
+          $identity = Get-Content -LiteralPath (Join-Path $proof 'source.json') -Raw | ConvertFrom-Json
+          $head = (git -C $src rev-parse HEAD).Trim()
+          $tree = (git -C $src rev-parse 'HEAD^{tree}').Trim()
+          $parent = (git -C $src rev-parse 'HEAD^').Trim()
+          if ($env:GITHUB_SHA -cne $identity.review_commit -or $head -cne $identity.built_commit -or $tree -cne $identity.built_tree -or $tree -cne '3673dcde5e76e329f91ca3367d7f97d6e39f58e7' -or $identity.manifest_sha256 -cne 'da6b10e3130b79eedcfbf28bf1c2686c94ff961f15f499da8e177d2e3de65025' -or $parent -cne '330ec3044bb28214297d22537148ecd81efd78fd') { throw 'Reviewed/reconstructed provenance mismatch.' }
+          $env:RUSTUP_TOOLCHAIN = $tc
+          if (((rustc "+$tc" -vV) -join "`n") -notmatch 'LLVM version: 23\.1\.5') { throw 'LLVM mismatch.' }
+          foreach ($n in 'RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','LLVM_PROFILE_FILE','FORTUN_PROFILE') { [Environment]::SetEnvironmentVariable($n,$null,'Process') }
+          rustc "+$tc" .github/scripts/fortun_v092_no_pgo_rustc.rs -o "$env:RUNNER_TEMP/fortun-no-pgo-rustc.exe"
+          if ($LASTEXITCODE) { throw 'Compiler witness unavailable.' }
+          $env:RUSTC_WRAPPER = Join-Path $env:RUNNER_TEMP 'fortun-no-pgo-rustc.exe'
+          $official = Join-Path $env:RUNNER_TEMP 'fortun-official.zip'
+          $log = Join-Path $env:RUNNER_TEMP 'fortun-no-pgo-build.log'
+          Write-Host 'Phase: official full Windows release build without PGO.'
+          try {
+            & (Join-Path $src 'scripts/build-release.ps1') -SkipInstaller -Toolchain $tc -VerifiedV092ShaderArchive $official *>&1 | ForEach-Object {
+              $_ | Out-File -LiteralPath $log -Append -Encoding utf8
+              $line = [string]$_
+              if ($line -match '^\s*Compiling (larp-gpu|larp-hle|larp|larp-launcher)\s') { Write-Host "Phase: compiling $($Matches[1])" }
+              elseif ($line -match '^\s*Finished .+ profile') { Write-Host 'Phase: Rust target build completed' }
+            }
+            if (-not $?) { throw 'Failed release build.' }
+          } catch {
+            $codes = @(Select-String -LiteralPath $log -Pattern '\b(?:E[0-9]{4}|LNK[0-9]{4}|MSB[0-9]{4})\b|shader-key failed|shader pack mismatch|could not compile' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
+            throw "Build failed (diagnostic categories: $($codes -join ', '))."
+          }
+          foreach ($crate in 'larp_gpu','vodka') {
+            if (!(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "fortun-no-pgo-$crate"))) { throw 'Missing runtime compiler witness.' }
+          }
+          $zip = Join-Path $src 'dist/vodka-win64.zip'
+          $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          $sums = Get-Content -LiteralPath (Join-Path $src 'dist/SHA256SUMS.txt') -Raw
+          if ($sums.Trim() -cne "$hash  vodka-win64.zip") { throw 'Unexpected release checksum or package set.' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'fortun-deliverable')
+          Copy-Item -LiteralPath $zip,(Join-Path $src 'dist/SHA256SUMS.txt'),(Join-Path $proof 'source.json') -Destination $out
+          [ordered]@{pgo=$false;verified_runtime_crates=@('larp_gpu','vodka');toolchain=$tc;llvm='23.1.5';lto='fat';codegen_units=1;target_cpu='x86-64-v3';package_sha256=$hash;tree=$tree} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'no-pgo.json')
+
+      - name: Upload the checked portable package and its small verification records
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fortun-v092-no-pgo-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/fortun-deliverable/vodka-win64.zip
+            ${{ runner.temp }}/fortun-deliverable/SHA256SUMS.txt
+            ${{ runner.temp }}/fortun-deliverable/source.json
+            ${{ runner.temp }}/fortun-deliverable/no-pgo.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
