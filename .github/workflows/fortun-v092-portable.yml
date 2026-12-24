@@ -48,7 +48,7 @@ jobs:
           if ((node -p "process.versions.node.split('.')[0]") -ne '24') { throw 'Upstream requires Node 24.' }
           npm install --global pnpm@11.21.0 --no-audit --no-fund
           if ($LASTEXITCODE -ne 0 -or (pnpm --version).Trim() -cne '11.21.0') { throw 'Pinned upstream pnpm unavailable.' }
-          rustc "+$tc" .github/scripts/fortun_rustc.rs -o "$env:RUNNER_TEMP/fortun-rustc.exe"
+          rustc "+$tc" .github/scripts/fortun_v092_release_rustc.rs -o "$env:RUNNER_TEMP/fortun-rustc.exe"
           if ($LASTEXITCODE) { throw 'Cannot prepare compiler witness.' }
 
       - name: Validate exact gameplay raw and merge using matching LLVM (nine regressions passed on same manifest)
@@ -74,6 +74,7 @@ jobs:
           if ($LASTEXITCODE -or !(Test-Path $dest)) { throw 'LLVM profile merge failed.' }
           & $llvm show $dest *> (Join-Path $env:RUNNER_TEMP 'fortun-show.log')
           if ($LASTEXITCODE) { throw 'LLVM merged profile unreadable.' }
+          if ((Get-FileHash $dest).Hash.ToLowerInvariant() -cne 'dda322c29ab050d22f455b62dc44105bef124e19c7906a26efdeb35a5911c813') { throw 'Merged profile differs from diagnosed profile.' }
           (Get-FileHash $dest).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP 'fortun-merged.sha256')
           Write-Host 'Gameplay raw digest, COFF ID, LLVM and reconstructed source verified; merged profile readable.'
 
@@ -100,8 +101,16 @@ jobs:
           # synthetic commit. Above is the equivalent two-checkout provenance gate.
           # Raw compiler logs and IR stay in RUNNER_TEMP, never public artifacts.
           $log = Join-Path $env:RUNNER_TEMP 'fortun-build.log'
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/fortun-release-diagnostics" | Out-Null
+          Write-Host 'Phase: official full Windows release build, no final linked IR.'
           try {
-            & (Join-Path $src 'scripts/build-release.ps1') -SkipInstaller -Toolchain $tc -PgoProfdata $env:FORTUN_PROFILE -VerifiedV092ShaderArchive $official *> $log
+            & (Join-Path $src 'scripts/build-release.ps1') -SkipInstaller -Toolchain $tc -PgoProfdata $env:FORTUN_PROFILE -VerifiedV092ShaderArchive $official *>&1 | ForEach-Object {
+              $_ | Out-File -LiteralPath $log -Append -Encoding utf8
+              $line = [string]$_
+              if ($line -match '^\s*Compiling (larp-gpu|larp-hle|larp|larp-launcher)\s') { Write-Host "Phase: compiling $($Matches[1])" }
+              elseif ($line -match '^\s*Finished .+ profile') { Write-Host 'Phase: Rust target build completed' }
+              elseif ($line -match '^Runtime build inputs:') { Write-Host 'Phase: runtime and upstream PDB verification complete' }
+            }
             if (-not $?) { throw 'Failed release build.' }
           } catch {
             # Output stable error codes/categories only, not lines containing private inputs.
@@ -109,6 +118,7 @@ jobs:
               ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
             throw "Portable build failed (diagnostic categories: $($codes -join ', ')). No private inputs or unfiltered logs published."
           }
+          Write-Host "Phase: strict GPU witness and exact mismatch verification."
           python -B .github/scripts/fortun_v092_pgo_proof.py
           if ($LASTEXITCODE) { throw 'No acceptable hot-function PGO proof; do not install.' }
           $zip = Join-Path $src 'dist/vodka-win64.zip'
